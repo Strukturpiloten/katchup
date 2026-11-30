@@ -312,7 +312,7 @@ def test_scheduled_backup_reads_yaml_on_every_run(managed):
 
     config = managed.path / r'collector %n ${HOME} "quoted" \ config.yaml'
     managed.config.rename(config)
-    launcher = managed.path / r'bin %n ${HOME} "quoted" \ launcher' / "katchup"
+    launcher = managed.path / r'backup [env=prod] %n ${HOME} "quoted" \ launcher' / "katchup"
     launcher.parent.mkdir()
     launcher.symlink_to(CLI)
     zone = "Europe/Berlin"

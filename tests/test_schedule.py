@@ -1,4 +1,5 @@
 import os
+import shlex
 import shutil
 import subprocess
 from pathlib import Path
@@ -50,7 +51,7 @@ def test_preview_is_read_only_even_with_enable(setup, manager):
     assert result.exit_code == 0, result.output
     assert manager == []
     assert not Path("xdg").exists()
-    assert f' -- "{setup.parent.parent}/bin $PATH %%n \\"quoted\\" \\\\ name/katchup"' in result.stdout
+    assert f' sh "{setup.parent.parent}/bin $PATH %%n \\"quoted\\" \\\\ name/katchup"' in result.stdout
     assert ' --config "' + str(setup.parent.parent) + '/config $HOME %%n \\"quoted\\" \\\\ name.yaml" backup' in result.stdout
     assert "Next elapse: tomorrow" in result.stdout
     assert "Type=oneshot" in result.stdout
@@ -66,6 +67,23 @@ def test_default_and_environment_config_paths(setup, manager, monkeypatch):
     monkeypatch.delenv("XDG_CONFIG_HOME")
     monkeypatch.delenv("KATCHUP_CONFIG")
     assert f'--config "{Path.home()}/.config/katchup/config.yaml"' in install("--dry-run").stdout
+
+
+def test_execstart_runs_launcher_with_brackets_and_equals(tmp_path, manager):
+    executable = tmp_path / "backup [env=prod]" / "katchup"
+    executable.parent.mkdir()
+    executable.write_text('#!/bin/sh\nprintf "%s\\n" "$@"\n')
+    executable.chmod(0o700)
+    config = tmp_path / "backup config.yaml"
+    units, _ = schedule.make_schedule(executable, config, "daily")
+    service = next(data.decode() for path, data in units.items() if path.name == schedule.SERVICE)
+    line = next(line for line in service.splitlines() if line.startswith("ExecStart=:"))
+    # This fixture uses the common subset of systemd and shell word quoting.
+    # The opt-in user-manager test also runs the unit with systemd's parser.
+    command = shlex.split(line.removeprefix("ExecStart=:"))
+    result = subprocess.run(command, capture_output=True, text=True, timeout=5)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.splitlines() == ["--config", str(config), "backup"]
 
 
 def test_install_reloads_only_and_identical_install_can_enable(manager):

@@ -41,11 +41,12 @@ def _exec_start(executable: Path, config: Path) -> str:
     command = _exec_path(executable)
     if any(c in _CONTROL_ESCAPES or c in "\\\"'*?[]" for c in str(executable)):
         # systemd rejects these characters in the executable itself, but
-        # accepts them in arguments. env execs the absolute path directly.
-        env = shutil.which("env", path=os.defpath)
-        if env is None:
-            raise OSError("Install env or use a launcher path without quotes, backslashes, glob or control characters.")
-        command = f"{_exec_path(Path(env))} -- {command}"
+        # accepts them in arguments. Pass the path as data to a fixed shell
+        # command so filenames containing '=' also retain their meaning.
+        shell = shutil.which("sh", path=os.defpath)
+        if shell is None:
+            raise OSError("Install sh or use a launcher path without quotes, backslashes, glob or control characters.")
+        command = rf'{_exec_path(Path(shell))} -c "exec \"$@\"" sh {command}'
     return f"ExecStart=:{command} --config {_exec_path(config)} backup\n"
 
 
