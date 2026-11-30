@@ -12,6 +12,7 @@ from typer.core import TyperGroup
 
 from katchup.diagnostics import Operation, check_tools
 from katchup.install import install_launcher
+from katchup.plan_cli import plan
 from katchup.rendering import OutputFormat, Renderer
 
 
@@ -89,6 +90,7 @@ def doctor(
         raise typer.Exit(1)
 
 
+app.command()(plan)
 app.add_typer(self_app, name="self")
 
 
