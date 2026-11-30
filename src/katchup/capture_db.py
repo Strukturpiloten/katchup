@@ -25,12 +25,15 @@ _VERSION = rb"([0-9][a-zA-Z0-9.+:_~() -]*)"
 @dataclass(frozen=True)
 class _Client:
     container: str | None
+    lock_fd: int
 
     def run(self, *args: str, stdin=None, stdout=subprocess.PIPE, variables=None) -> bytes:
         settings = {"LC_ALL": "C", **(variables or {})}
         command = list(args)
         if self.container is not None:
-            command = ["podman", "exec"]
+            # Some Podman configurations force remote mode despite --remote=false.
+            # --syslog is a local-only flag, so those clients fail before connecting.
+            command = ["podman", "--remote=false", "--syslog=false", "exec"]
             if stdin is not None:
                 command.append("--interactive")
             for key, value in settings.items():
@@ -40,7 +43,7 @@ class _Client:
             result = subprocess.run(
                 command, env={**os.environ, **settings},
                 stdin=stdin if stdin is not None else subprocess.DEVNULL,
-                stdout=stdout, stderr=subprocess.DEVNULL, check=False,
+                stdout=stdout, stderr=subprocess.DEVNULL, pass_fds=(self.lock_fd,), check=False,
             )
         except OSError:
             raise CaptureError(f"could not start {args[0]} in its execution context") from None
@@ -217,7 +220,7 @@ def _postgresql(client: _Client, directory: Path, create: DatabaseCreate) -> Com
 def capture_database(work: ComponentWork, database: Database) -> ComponentResult:
     create = database.create
     endpoint = create.endpoint
-    client = _Client(endpoint.container)
+    client = _Client(endpoint.container, work.lock_fd)
     if endpoint.credentials is not None:
         if endpoint.credentials.scope != endpoint.scope:
             raise CaptureError("capture credential scope must match the client execution context")

@@ -3,6 +3,8 @@
 import json
 import os
 import shutil
+import signal
+import socket
 import subprocess
 import sys
 from contextlib import contextmanager
@@ -114,6 +116,62 @@ raise SystemExit({exit_code})
     assert state["partial"] == 1 and state["runs"] == []
 
 
+def test_export_keeps_lock_after_parent_sigkill(tmp_path, monkeypatch):
+    started = tmp_path / "export-started"
+    released = tmp_path / "release-export"
+    executable(tmp_path, "mariadb-dump", f"""
+from pathlib import Path
+from time import monotonic, sleep
+
+print('-- MariaDB dump 10.19  Distrib 11.8.1-MariaDB')
+print('-- Server version\t11.8.1-MariaDB', flush=True)
+try:
+    Path({str(started)!r}).touch(exist_ok=False)
+except FileExistsError:
+    pass
+else:
+    deadline = monotonic() + 15
+    while not Path({str(released)!r}).exists() and monotonic() < deadline:
+        sleep(0.01)
+print('-- Dump completed on 2026-01-01 00:00:00')
+""", monkeypatch)
+    config = configure(tmp_path, "mariadb", {})
+    with subprocess.Popen([CLI, "--config", config, "capture", SELECTOR]) as process:
+        try:
+            deadline = monotonic() + 5
+            while not started.exists() and process.poll() is None and monotonic() < deadline:
+                sleep(0.01)
+            assert started.is_file()
+            spool = tmp_path / "spool" / SELECTOR / "partial"
+            active, = spool.iterdir()
+            dump = active / "components" / "databases" / "fixture" / ".database.sql.partial"
+            initial = dump.read_bytes()
+            process.kill()
+            assert process.wait(timeout=5) == -signal.SIGKILL
+
+            blocked = capture(config, check=False)
+            assert blocked.returncode == 1 and b"already running" in blocked.stderr
+            assert list(spool.iterdir()) == [active]
+            assert dump.read_bytes() == initial
+            assert listing(config)["runs"] == []
+        finally:
+            if process.poll() is None:
+                process.kill()
+            released.touch()
+
+    deadline = monotonic() + 5
+    while monotonic() < deadline:
+        retry = capture(config, check=False)
+        if retry.returncode == 0:
+            assert json.loads(retry.stdout)["recovered_partial"] == 1
+            break
+        assert b"already running" in retry.stderr
+        sleep(0.05)
+    else:
+        pytest.fail("source lock did not release after the export ended")
+    published(config, "mariadb-sql-v1", "mariadb")
+
+
 @pytest.mark.skipif(
     os.getenv("KATCHUP_DATABASE_INTEGRATION") != "1",
     reason="requires opt-in and locally available PostgreSQL and MariaDB Podman images",
@@ -158,7 +216,7 @@ class TestNativeDatabaseCapture:
         return int(result.stdout.strip().rsplit(b":", 1)[1])
 
     @pytest.mark.parametrize("scope", ["host", "container"])
-    def test_mariadb_dump_and_import(self, tmp_path, scope):
+    def test_mariadb_dump_and_import(self, tmp_path, monkeypatch, scope):
         if scope == "host" and not shutil.which("mariadb-dump"):
             pytest.skip("requires the host mariadb-dump client")
         with self.server("docker.io/library/mariadb:11.8", {
@@ -186,7 +244,11 @@ CREATE DATABASE restored_fixture;
                 create["container"] = container
             create["credentials"] = {"scope": scope, "path": str(secret)}
             config = configure(tmp_path, "mariadb", create)
-            capture(config)
+            with monkeypatch.context() as environment:
+                if scope == "container":
+                    environment.setenv("CONTAINER_HOST", f"unix://{tmp_path}/absent-podman.sock")
+                    assert command("podman", "inspect", container, check=False).returncode != 0
+                capture(config)
             component, dumps = published(config, "mariadb-sql-v1", "mariadb")
             assert component["tools"]["mariadb-dump"]
             dump = dumps["database.sql"]
@@ -226,6 +288,26 @@ CREATE DATABASE restored_fixture;
                 create["container"] = container
             create["credentials"] = {"scope": scope, "path": str(secret)}
             config = configure(tmp_path, "postgresql", create)
+            if scope == "container":
+                with socket.socket(socket.AF_UNIX) as remote, monkeypatch.context() as environment:
+                    address = tmp_path / "remote.sock"
+                    remote.bind(str(address))
+                    remote.listen()
+                    remote.setblocking(False)
+                    podman_config = tmp_path / "containers-override.conf"
+                    podman_config.write_text(
+                        '[engine]\nremote = true\nactive_service = "fixture"\n'
+                        '[engine.service_destinations.fixture]\n'
+                        f'uri = "unix://{address}"\n'
+                    )
+                    environment.delenv("CONTAINER_HOST", raising=False)
+                    environment.delenv("CONTAINER_CONNECTION", raising=False)
+                    environment.setenv("CONTAINERS_CONF_OVERRIDE", str(podman_config))
+                    blocked = capture(config, check=False)
+                    assert blocked.returncode == 1
+                    assert listing(config)["runs"] == []
+                    with pytest.raises(BlockingIOError):
+                        remote.accept()
             capture(config)
             component, dumps = published(config, "postgresql-custom-v1", "postgresql")
             assert component["tools"]["pg_dump"] and component["tools"]["pg_dumpall"]

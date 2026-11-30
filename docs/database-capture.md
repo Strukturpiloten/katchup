@@ -4,9 +4,11 @@ Run `katchup capture HOST/SOURCE` on the source host. Katchup finishes the
 logical exports there before making the run available for collection. You can
 connect to a managed endpoint from a host client or use the clients installed
 in a running Podman container. The capture account needs access to Podman in
-the same user context that owns that container. Podman commands run without a
-TTY. Each client runs with closed stdin except when katchup feeds the completed
-archive into `pg_restore` for verification.
+the same user context that owns that container. Podman uses the source host's
+local engine and runs without a TTY. Each client runs with closed stdin except
+when katchup feeds the completed archive into `pg_restore` for verification.
+If Podman configuration forces remote-only mode, capture fails. Run it with
+a Podman configuration that enables the local engine.
 
 ```yaml
 databases:
@@ -90,7 +92,8 @@ exports and reads both the PostgreSQL archive table of contents and its data
 through `pg_restore`. Client stderr stays out of the artifacts and CLI reports
 to protect connection details. A failure reports the tool and status or the
 failed verification check. The run stays partial while previous ready runs
-remain collectable.
+remain collectable. If katchup is killed while the export process is still
+running, the export keeps the source locked until it exits.
 
 The manifest records the engine, saved format, native client and server
 versions, export start and finish times, and SHA-256 for each artifact.
