@@ -14,12 +14,14 @@ from katchup.capture_fs import (
     CopyBoundary,
     TreeCopy,
     check_private_overlap,
+    check_private_paths,
     inode,
     mount_id,
     mounted_at,
     open_directory,
     read_mounts,
 )
+from katchup.capture_volume import capture_volume
 from katchup.config import Capture, Config, Database, Volume
 from katchup.manifest import (
     Component,
@@ -70,6 +72,10 @@ class ComponentWork:
         """Source lock to pass to children that could outlive the capture process."""
         return self._run.lock_fd
 
+    def check_private_paths(self, selection: PathSelection) -> None:
+        """Exclude overlap with the spool and every source's snapshot scratch."""
+        check_private_paths(selection, read_mounts(), self._run.spool, self._run.scratch_roots)
+
     def capture_tree(self, selection: PathSelection, policy: Capture) -> ComponentResult:
         """Capture a file selection or a resolved volume mountpoint."""
         if policy.scratch is not None and policy.scratch not in self._run.scratch_roots:
@@ -77,9 +83,7 @@ class ComponentWork:
         started = utc_now()
         finished = None
         mounts = read_mounts()
-        check_private_overlap(selection, self._run.spool, mounts, "spool")
-        for scratch in self._run.scratch_roots:
-            check_private_overlap(selection, scratch, mounts, "snapshot scratch")
+        check_private_paths(selection, mounts, self._run.spool, self._run.scratch_roots)
         output = self.directory / "tree"
         output.mkdir()
         copier = TreeCopy(selection, mounts)
@@ -171,7 +175,7 @@ def capture_source(
     selector: str,
     *,
     database_capture: DatabaseCapture | None = None,
-    volume_capture: VolumeCapture | None = None,
+    volume_capture: VolumeCapture | None = capture_volume,
     max_pending: int = DEFAULT_MAX_PENDING,
 ) -> CaptureResult:
     """Capture the configured source. Contributors run before ready publication."""

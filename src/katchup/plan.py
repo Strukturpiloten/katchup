@@ -1,10 +1,12 @@
-"""Build an offline report from a validated configuration."""
+"""Build a configuration report with optional source-host volume checks."""
 
 from __future__ import annotations
 
 from typing import NotRequired, TypedDict
 
-from katchup.config import Capture, Config, DatabaseEndpoint
+from katchup.capture_fs import CaptureError
+from katchup.capture_volume import inspect_volume, volume_warning
+from katchup.config import VOLUME_METHODS, Capture, Config, DatabaseEndpoint
 
 
 class CapturePlan(TypedDict):
@@ -48,9 +50,13 @@ class VolumePlan(TypedDict):
     engine: str
     volume: str
     create_method: str
+    available_methods: list[str]
     capture: CapturePlan | None
     restore_volume: str
     restore_mode: str
+    helper_image: NotRequired[str]
+    warning: NotRequired[str]
+    runtime: NotRequired[dict]
 
 
 class Plan(TypedDict):
@@ -82,9 +88,38 @@ def _target(endpoint: DatabaseEndpoint) -> EndpointPlan:
     }
 
 
-def plan_source(config: Config, selector: str) -> Plan:
-    """Describe effective selections and methods without reading source or credential files."""
+def plan_source(config: Config, selector: str, *, check_volumes: bool = False) -> Plan:
+    """Describe effective selections and optionally check local engines and volume storage."""
     host, source = config.source(selector)
+    volumes: list[VolumePlan] = []
+    scratch_roots = tuple(sorted({
+        policy.scratch
+        for other in host.sources.values()
+        for group in (other.files, other.volumes)
+        for component in group.values()
+        if (policy := component.create.capture) is not None and policy.scratch is not None
+    })) if check_volumes else ()
+    for name, volume in source.volumes.items():
+        entry: VolumePlan = {
+            "name": name,
+            "engine": volume.engine,
+            "volume": volume.name,
+            "create_method": volume.create.method,
+            "available_methods": list(VOLUME_METHODS[volume.engine]),
+            "capture": _capture(volume.create.capture) if volume.create.capture else None,
+            "restore_volume": volume.restore.name,
+            "restore_mode": volume.restore.mode,
+        }
+        if volume.create.helper_image:
+            entry["helper_image"] = volume.create.helper_image
+        if warning := volume_warning(volume):
+            entry["warning"] = warning
+        if check_volumes:
+            try:
+                entry["runtime"] = inspect_volume(volume, host.spool, scratch_roots)
+            except (CaptureError, OSError) as exc:
+                raise CaptureError(f"{selector} volumes/{name}: {exc}") from None
+        volumes.append(entry)
     return {
         "selector": selector,
         "ssh_alias": host.ssh_alias,
@@ -119,16 +154,5 @@ def plan_source(config: Config, selector: str) -> Plan:
             }
             for name, database in source.databases.items()
         ],
-        "volumes": [
-            {
-                "name": name,
-                "engine": volume.engine,
-                "volume": volume.name,
-                "create_method": volume.create.method,
-                "capture": _capture(volume.create.capture) if volume.create.capture else None,
-                "restore_volume": volume.restore.name,
-                "restore_mode": volume.restore.mode,
-            }
-            for name, volume in source.volumes.items()
-        ],
+        "volumes": volumes,
     }

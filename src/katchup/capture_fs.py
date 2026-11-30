@@ -8,6 +8,7 @@ import os
 import re
 import shutil
 import stat
+from collections.abc import Iterable
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
@@ -132,6 +133,15 @@ def check_private_overlap(
             raise CaptureError(f"selected paths overlap the private {label} at {path}")
 
 
+def check_private_paths(
+    selection: PathSelection, mounts: dict[PurePosixPath, Mount],
+    spool: PurePosixPath, scratch_roots: Iterable[PurePosixPath],
+) -> None:
+    check_private_overlap(selection, spool, mounts, "spool")
+    for scratch in scratch_roots:
+        check_private_overlap(selection, scratch, mounts, "snapshot scratch")
+
+
 def _metadata(src: int, dst: int, info: os.stat_result) -> None:
     created = os.fstat(dst)
     if (created.st_uid, created.st_gid) != (info.st_uid, info.st_gid):
@@ -164,10 +174,20 @@ def _copy_data(src: int, dst: int) -> None:
             shutil.copyfileobj(reader, writer, length=1024 * 1024)
 
 
+def can_preserve_owner(uid: int, gid: int) -> bool:
+    return os.geteuid() == 0 or (
+        uid == os.geteuid() and gid in {os.getegid(), *os.getgroups()}
+    )
+
+
 class TreeCopy:
-    def __init__(self, selection: PathSelection, mounts: dict[PurePosixPath, Mount]):
+    def __init__(
+        self, selection: PathSelection, mounts: dict[PurePosixPath, Mount],
+        *, check_owners: bool = False,
+    ):
         self.selection = selection
         self.mounts = mounts
+        self.check_owners = check_owners
         self.hardlinks: dict[tuple[int, int, int], Path] = {}
 
     def visit(
@@ -193,6 +213,8 @@ class TreeCopy:
                 or (boundary.from_snapshot and stat.S_ISDIR(info.st_mode) and info.st_ino == 2)
             ):
                 raise CaptureError(f"{path} crosses a Btrfs subvolume boundary without a capture method")
+            if self.check_owners and not can_preserve_owner(info.st_uid, info.st_gid):
+                raise CaptureError(f"capture account cannot preserve UID/GID {info.st_uid}:{info.st_gid} at {path}")
             if stat.S_ISLNK(info.st_mode):
                 if target is not None:
                     self._symlink(parent, name, handle, info, target)

@@ -7,7 +7,7 @@ katchup --config examples/config.yaml plan demo/site
 katchup --config examples/config.yaml plan demo/site --output json
 ```
 
-`--config` goes before the command. Its default comes from `KATCHUP_CONFIG`, then `$XDG_CONFIG_HOME/katchup/config.yaml` or `~/.config/katchup/config.yaml`. Planning reads the global file and all referenced host files. It reports effective paths and methods without connecting to a source host, reading credentials, or looking at backup data. A configuration error exits with status 1 and a diagnostic on standard error. Mounts, nested subvolumes, volume mountpoints, credential permissions, and the types of selected paths require checks on the machine that performs the operation.
+`--config` goes before the command. Its default comes from `KATCHUP_CONFIG`, then `$XDG_CONFIG_HOME/katchup/config.yaml` or `~/.config/katchup/config.yaml`. Planning reads the global file and all referenced host files. It reports effective paths and methods without connecting to a source host or reading credentials. On the source host, add `--check-volumes` to inspect local volume storage and check that the capture account can access it. Failed configuration and volume checks exit with status 1 and a diagnostic on standard error.
 
 ## Global file
 
@@ -72,9 +72,12 @@ Each entry under `volumes` declares an `engine`, a runtime `name`, and a `create
 | --- | --- | --- |
 | `podman` | `podman-export` | Native archive. |
 | `podman` | `filesystem` | Inherits source capture or uses its own `create.capture`. |
-| `docker` | `filesystem` | Requires `staging` for capture through a runtime-mounted view. |
+| `docker` | `filesystem` | Requires `staging` for capture through a read-only helper container. Optionally set `create.helper_image` to a locally installed image. The default is `debian:bookworm-slim`. |
 
 `restore.name` defaults to the configured volume name. `restore.mode` defaults to `require-empty`. Podman accepts `merge` for archives. Filesystem trees allow `overwrite` and `mirror`. Restore checks the mode against the saved format, which can differ from the current capture method.
+
+Use a file-tree component for bind mounts. See [Named volume capture](capture.md#named-volume-capture)
+for storage and ownership requirements.
 
 ## Python interface
 

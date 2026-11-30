@@ -3,7 +3,7 @@
 Katchup's v1 workflow captures application files, databases, and volumes on a
 source host. A collector pulls completed runs over SSH and keeps restore points
 on Btrfs. This repository provides the installer, CLI, prerequisite checks,
-planning, source-side filesystem capture, and collection. Follow the
+planning, source-side filesystem and named-volume capture, and collection. Follow the
 [v1 workflow issue](https://github.com/Strukturpiloten/katchup/issues/1).
 
 ## Install on the collector or source host

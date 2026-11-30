@@ -136,13 +136,64 @@ a selected root have `metadata: null` in the inventory. Verification still
 requires those paths and directory types. Observe the saved boundaries during
 restore, including when removing files in mirror mode.
 
+## Named volume capture
+
+Run volume checks under the same account and on the same source host as the
+scheduled capture. Use `plan` without the flag for configuration-only planning.
+
+```sh
+katchup --config /home/example/.config/katchup/config.yaml plan demo/site --check-volumes --output json
+```
+
+- Podman `podman-export` runs local native volume export and stores a checksummed
+  `podman-volume-tar-v1` artifact. For rootless Podman, run as the account that
+  owns that Podman storage. The archive preserves numeric ownership as seen by
+  Podman, including files owned by mapped IDs.
+- Podman `filesystem` resolves the engine's local mountpoint. A `btrfs` policy
+  requires the containing subvolume and captures data from a read-only snapshot.
+  A `staging` policy copies the live directory. The capture account must be able
+  to read the tree and preserve its host UID/GID, permissions, timestamps,
+  extended attributes and links. For rootless volume data whose mapped owners
+  prevent those operations, use `podman-export` if an archive suits the backup.
+- Docker `filesystem` requires `staging` and a locally installed helper image
+  with GNU tar, a POSIX shell, and standard Linux utilities including GNU
+  `find`, `stat`, and `awk`. The helper mounts the named volume read-only,
+  streams its contents with numeric IDs, ACLs and extended attributes, and
+  runs without networking or image pulls. The source host needs GNU tar and
+  a capture account that can preserve the helper's emitted UID/GID and metadata
+  when materializing and sealing the tree. Use a trusted helper image with no
+  declared volumes. `create.helper_image` accepts a digest-pinned image reference.
+
+Capture supports the local volume driver on Btrfs, ext2/3/4, XFS, and ZFS.
+Mount-altering driver options, plugin drivers, and bind-backed named volumes
+are unsupported. Configure bind mounts as file trees. The checked plan reports
+the runtime mountpoint, filesystem and ownership space. Docker requires a local
+Unix socket context and permission to stat the daemon's reported mountpoint.
+Katchup compares the helper's kernel boot ID and mounted directory identity
+with the source host before reading the view. The read-only helper reads the
+volume data. All methods reject overlap with the private spool or any configured
+snapshot scratch directory on the host. File-tree capture requires regular
+files, directories and links.
+
+The manifest records the saved format, engine, volume name, driver, storage
+filesystem, capture interval and ownership space with UID/GID maps. For
+`filesystem-tree-v1` artifacts, `details.volume_root` identifies the relative
+directory containing the volume's files inside the artifact. Restore readers
+should use this recorded format and layout when capture settings change.
+
+Live archives and staged trees can span writes and do not provide database
+consistency. A Btrfs snapshot captures filesystem state at one instant, with
+the database files in whatever state the application had written at that
+instant. For an online database, use a database component to capture a
+consistent logical dump.
+
 ## Contributor interface
 
 Database and volume modules can pass callbacks to
 `capture_source(config, selector, database_capture=..., volume_capture=...)`.
 Each callback receives a `ComponentWork` and the component's typed
-configuration (`Database` or `Volume`). Register the callback in the CLI's
-call to `capture_source` when adding its implementation. Capture calls database
+configuration (`Database` or `Volume`). The source capture service registers
+its named-volume contributor by default. Capture calls database
 contributors first and waits for each contributor to finish before ready
 publication. A configured component without a registered contributor blocks
 publication.

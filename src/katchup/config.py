@@ -104,6 +104,7 @@ class Database:
 class VolumeCreate:
     method: str
     capture: Capture | None
+    helper_image: str | None = None
 
 
 @dataclass(frozen=True)
@@ -381,21 +382,32 @@ def _database(node: _Node) -> Database:
     return Database(engine, capture, target)
 
 
+VOLUME_METHODS = {"podman": ("podman-export", "filesystem"), "docker": ("filesystem",)}
+DEFAULT_DOCKER_HELPER_IMAGE = "debian:bookworm-slim"
+
+
 def _volume(node: _Node, capture: Capture) -> Volume:
     node.mapping("engine", "name", "create", "restore")
-    engine = node.get("engine").choice("podman", "docker")
+    engine = node.get("engine").choice(*VOLUME_METHODS)
     name = node.get("name").identifier()
     create = node.get("create")
-    create.mapping("method", "capture")
-    methods = ("podman-export", "filesystem") if engine == "podman" else ("filesystem",)
-    method = create.get("method").choice(*methods)
+    create.mapping("method", "capture", "helper_image")
+    method = create.get("method").choice(*VOLUME_METHODS[engine])
     effective_capture = None
+    helper_image = None
     if method == "filesystem":
         effective_capture = _capture_override(create, capture)
         if engine == "docker" and effective_capture.backend != "staging":
             raise create.error("Docker filesystem capture requires the staging backend")
     elif "capture" in create.mapping():
         raise create.error("capture settings require the filesystem method")
+    if engine == "docker":
+        image = create.get("helper_image", DEFAULT_DOCKER_HELPER_IMAGE)
+        helper_image = image.string()
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.:/@-]*", helper_image):
+            raise image.error("expected a Docker image reference")
+    elif "helper_image" in create.mapping():
+        raise create.error("helper_image requires Docker filesystem capture")
     restore = node.get("restore", {})
     restore.mapping("name", "mode")
     modes = ("require-empty", "merge", "overwrite", "mirror") if engine == "podman" else (
@@ -403,7 +415,7 @@ def _volume(node: _Node, capture: Capture) -> Volume:
     )
     mode = restore.get("mode", "require-empty").choice(*modes)
     target = VolumeRestore(restore.get("name", name).identifier(), mode)
-    return Volume(engine, name, VolumeCreate(method, effective_capture), target)
+    return Volume(engine, name, VolumeCreate(method, effective_capture, helper_image), target)
 
 
 def _retention(node: _Node, defaults: Retention) -> Retention:
