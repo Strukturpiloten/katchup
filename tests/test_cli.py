@@ -83,7 +83,8 @@ def test_config_path_precedence(monkeypatch, tmp_path):
     assert Path(explicit.stdout.strip()) == Path("explicit.yaml")
 
 
-def test_completion():
+def test_completion(monkeypatch):
+    monkeypatch.setenv("_TYPER_COMPLETE_TEST_DISABLE_SHELL_DETECTION", "1")
     result = runner.invoke(app, ["--show-completion", "bash"], prog_name="katchup")
     assert result.exit_code == 0
     assert "_KATCHUP_COMPLETE" in result.stdout

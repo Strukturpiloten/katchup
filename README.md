@@ -24,8 +24,8 @@ directory to your interactive `PATH` to use the short command name.
 
 ```sh
 katchup --install-completion
-# To see the Bash script before adding it to your shell configuration
-katchup --show-completion bash
+# To see the completion script for your current shell
+katchup --show-completion
 ```
 
 Use `-h` or `--help` on any command. Put `--no-color` and `--config PATH`
@@ -47,6 +47,11 @@ katchup collect demo/site --output json
 
 See [Collection and local history](docs/collection.md) for SSH setup, retry
 behavior, and retention.
+
+Run `katchup inventory` for configured sources, `katchup backups` for
+retained restore points, and `katchup status` for collection progress.
+See [Inventory and status](docs/inventory.md) for selectors, remote checks,
+and the JSON report format.
 
 ## Source host prerequisites
 

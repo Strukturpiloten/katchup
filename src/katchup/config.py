@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import re
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
@@ -449,6 +450,14 @@ def _host(path: Path, host_id: str, retention: Retention) -> Host:
         spool=spool,
         sources=node.get("sources").named(lambda source: _source(source, spool, retention)),
     )
+
+
+def default_config_path() -> Path:
+    xdg_config = os.environ.get("XDG_CONFIG_HOME")
+    config_home = Path(xdg_config) if xdg_config else Path.home() / ".config"
+    if not config_home.is_absolute():
+        config_home = Path.home() / ".config"
+    return config_home / "katchup" / "config.yaml"
 
 
 def load_config(path: Path) -> Config:
