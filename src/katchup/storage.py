@@ -241,7 +241,7 @@ class SourceHistory:
         temporary.rename(path)
         fsync_directory(self.receipts)
 
-    def _clear_pruned(self, container: Path) -> None:
+    def _delete_pruned_snapshot(self, container: Path) -> None:
         run_id = _run_id(container.name.removeprefix(".pruned-"))
         receipt = self.receipt(run_id)
         if receipt is None:
@@ -251,17 +251,14 @@ class SourceHistory:
         if self._subvolume(path, readonly=True):
             read_manifest(path, self.selector, run_id, receipt)
             self._btrfs("subvolume", "delete", "--commit-after", path)
-        container.rmdir()
-        fsync_directory(self.partial)
 
     def prune(self, retention: Retention) -> tuple[str, ...]:
         """Apply UTC calendar buckets while preserving pending runs and the latest point."""
-        for abandoned in sorted(self.partial.glob(".pruned-*")):
-            self._clear_pruned(abandoned)
+        expired = sorted(self.partial.glob(".pruned-*"))
+        for container in expired:
+            self._delete_pruned_snapshot(container)
         runs = self.list_runs()
-        if not runs:
-            return ()
-        keep = {runs[0].run_id}
+        keep = {runs[0].run_id} if runs else set()
         days, weeks, months = set(), set(), set()
         for run in runs:
             date = run.captured_at.date()
@@ -284,8 +281,23 @@ class SourceHistory:
             if receipt is not None and receipt != run.manifest_sha256:
                 raise CaptureError(f"local receipt digest mismatch for {self.selector} run {run.run_id}")
             if run.run_id not in keep and receipt is not None:
-                expired = self.partial / f".pruned-{run.run_id}"
-                run.path.parent.rename(expired)
-                self._clear_pruned(expired)
+                container = self.partial / f".pruned-{run.run_id}"
+                run.path.parent.rename(container)
+                self._delete_pruned_snapshot(container)
+                expired.append(container)
                 removed.append(run.run_id)
+        if expired:
+            # Deletion can return before the cleaner releases the extents.
+            # Keep the containers until the wait finishes so a retry can resume it.
+            self.sync()
+            try:
+                self._btrfs("subvolume", "sync", self.published)
+            except CaptureError as error:
+                # Older btrfs-progs can require elevated privileges to wait.
+                if not str(error).endswith(": Operation not permitted"):
+                    raise
+            self.sync()
+            for container in expired:
+                container.rmdir()
+            fsync_directory(self.partial)
         return tuple(removed)

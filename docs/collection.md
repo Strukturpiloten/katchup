@@ -29,8 +29,8 @@ The collector invokes `katchup capture-spool list` and `capture-spool ack`
 through SSH. Put the prepared `katchup` executable and `rsync` on the remote
 account's noninteractive PATH. The source uses its default configuration path
 or `KATCHUP_CONFIG` as set on the source host. Both sides need the same
-selector and source spool path. Use rsync 3.1.3 or later so the collector can
-preserve and verify nanosecond mtimes.
+selector and source spool path. Use rsync 3.2.4 or later on both hosts for
+`--fsync` and nanosecond timestamp preservation.
 
 Set `storage.path` to a private directory on a writable Btrfs filesystem,
 owned by the collector account with mode `0700`. Katchup can create the
@@ -63,6 +63,11 @@ days, weekly periods are ISO weeks starting Monday, and monthly periods are
 calendar months. A run can satisfy multiple tiers. A count of zero disables
 that tier. Retention always keeps the newest snapshot and any published run
 whose acknowledgement is pending. It leaves partial transfers intact.
+Collection applies retention before pulling the ready queue and after each
+acknowledgement, so a later pull in the same batch can use the reclaimed space.
+Some versions of Btrfs tools require elevated privileges to wait for deletion
+cleanup. Under those versions, an unprivileged collector can retry a pull
+after Btrfs finishes reclaiming the space.
 
 Global `retention` settings are defaults for every source. A source can
 override individual tiers in its host file.

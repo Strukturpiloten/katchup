@@ -4,6 +4,7 @@ import os
 import shutil
 import subprocess
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager, nullcontext
 from datetime import UTC, datetime
 from pathlib import Path
 from threading import Event
@@ -32,7 +33,7 @@ def backend(monkeypatch):
     subvolumes = {}
 
     def fake_btrfs(*args, pass_fds):
-        if args[:2] == ("filesystem", "sync"):
+        if args[:2] in (("filesystem", "sync"), ("subvolume", "sync")):
             return ""
         if args[:2] == ("subvolume", "create"):
             args[-1].mkdir()
@@ -366,22 +367,40 @@ def test_source_retention_override_applies_to_cli(site):
     assert [run.run_id for run in site.history.list_runs()] == ids[:0:-1]
 
 
+def test_prune_resumes_waiting_for_storage_cleanup(site, monkeypatch):
+    site.host_config.write_text(site.host_config.read_text().replace("daily: 2", "daily: 1"))
+    prior = site.capture(datetime(2025, 1, 1, tzinfo=UTC))
+    assert site.cli().exit_code == 0
+    newest = site.capture(datetime(2025, 1, 2, tzinfo=UTC))
+    command = storage.SourceHistory._btrfs
+    cleanup = []
+
+    def interrupt(history, *args):
+        if args[:2] == ("subvolume", "sync"):
+            cleanup.append(args)
+            if len(cleanup) == 1:
+                raise CaptureError("synthetic interruption waiting for Btrfs cleanup")
+        return command(history, *args)
+
+    monkeypatch.setattr(storage.SourceHistory, "_btrfs", interrupt)
+    failed = site.cli()
+    assert failed.exit_code == 1 and "interruption waiting for Btrfs cleanup" in failed.stdout
+    assert [run.run_id for run in site.history.list_runs()] == [newest]
+    retired = site.state / "partial" / f".pruned-{prior}"
+    assert retired.is_dir() and not (retired / "snapshot").exists()
+
+    recovered = site.cli()
+    assert recovered.exit_code == 0, recovered.output
+    assert len(cleanup) == 2 and not retired.exists()
+    assert [run.run_id for run in site.history.list_runs()] == [newest]
+
+
 @pytest.mark.skipif(
     not os.environ.get("KATCHUP_TEST_LOOP_MOUNTS") or not os.environ.get("KATCHUP_TEST_BTRFS_DIR"),
     reason="requires a private mount namespace and disposable loop-mounted Btrfs",
 )
 def test_rsync_runs_out_of_space_on_disposable_btrfs(site, tmp_path):
-    image = tmp_path / "collector.img"
-    with image.open("wb") as stream:
-        stream.truncate(160 * 1024 * 1024)
-    subprocess.run(["mkfs.btrfs", "-q", image], check=True)
-    mount = tmp_path / "collector-mount"
-    mount.mkdir()
-    subprocess.run(["mount", "-t", "btrfs", "-o", "loop", image, mount], check=True)
-    try:
-        local = mount / "collector"
-        site.config_path.write_text(site.config_path.read_text().replace(str(site.history.root), str(local)))
-        site.history = storage.BtrfsStorage(local)
+    with collector_loop(site, tmp_path, size_mib=160) as (image, mount):
         prior = site.capture()
         initial = site.cli()
         assert initial.exit_code == 0, initial.output
@@ -403,5 +422,71 @@ def test_rsync_runs_out_of_space_on_disposable_btrfs(site, tmp_path):
         assert recovered.exit_code == 0, recovered.output
         assert site.history.list_runs()[0].run_id == run_id
         assert site.remote.list_ready() == ()
+
+
+@contextmanager
+def collector_loop(site, tmp_path, *, size_mib):
+    image = tmp_path / "collector.img"
+    with image.open("wb") as stream:
+        stream.truncate(size_mib * 1024 * 1024)
+    subprocess.run(["mkfs.btrfs", "-q", "--mixed", "-m", "single", "-d", "single", image], check=True)
+    mount = tmp_path / "collector-mount"
+    mount.mkdir()
+    subprocess.run(["mount", "-t", "btrfs", "-o", "loop", image, mount], check=True)
+    try:
+        local = mount / "collector"
+        site.config_path.write_text(site.config_path.read_text().replace(str(site.history.root), str(local)))
+        site.history = storage.BtrfsStorage(local)
+        yield image, mount
     finally:
         subprocess.run(["umount", mount], check=True)
+
+
+@pytest.mark.parametrize("interrupted", [False, True], ids=["same-batch", "restart"])
+def test_retention_makes_room_for_queued_runs(site, tmp_path, monkeypatch, interrupted):
+    real = os.environ.get("KATCHUP_TEST_BTRFS_DIR") and os.environ.get("KATCHUP_TEST_LOOP_MOUNTS")
+    filesystem = collector_loop(site, tmp_path, size_mib=512) if real else nullcontext()
+    # Two runs fit with space for Btrfs metadata, while three exceed the image size.
+    payload_size = 180 * 1024 * 1024 if real else 512
+    with filesystem as location:
+        site.host_config.write_text(site.host_config.read_text().replace("daily: 2", "daily: 1"))
+        prior = site.capture(datetime(2025, 1, 1, tzinfo=UTC), os.urandom(payload_size))
+        baseline = site.cli()
+        assert baseline.exit_code == 0, baseline.output
+        first = site.capture(datetime(2025, 1, 2, tzinfo=UTC), os.urandom(payload_size))
+        second = site.capture(datetime(2025, 1, 3, tzinfo=UTC), os.urandom(payload_size))
+
+        def capacity(remote, destination):
+            if remote.name != second:
+                return
+            assert (site.state / "published" / first).is_dir()
+            if not real and (site.state / "published" / prior).exists():
+                raise OSError(errno.ENOSPC, "synthetic capacity for two runs")
+
+        site.before_pull = capacity
+        if interrupted:
+            prune = storage.SourceHistory.prune
+            stopped = False
+
+            def break_after_ack(history, policy):
+                nonlocal stopped
+                if history.receipt(first) is not None and not stopped:
+                    stopped = True
+                    raise OSError(errno.EIO, "synthetic interruption before retention")
+                return prune(history, policy)
+
+            monkeypatch.setattr(storage.SourceHistory, "prune", break_after_ack)
+            failure = site.cli()
+            assert failure.exit_code == 1 and "interruption before retention" in failure.stdout
+            assert [run.run_id for run in site.history.list_runs()] == [first, prior]
+            assert [run.path.name for run in site.remote.list_ready()] == [second]
+
+        success = site.cli()
+        if success.exit_code != 0 and location is not None:
+            _, mount = location
+            pytest.fail(success.output + subprocess.check_output(["btrfs", "filesystem", "usage", mount], text=True))
+        assert success.exit_code == 0, success.output
+        report = json.loads(success.stdout)["sources"][0]
+        assert report["pruned"] == [prior, first]
+        assert [run.run_id for run in site.history.list_runs()] == [second]
+        assert site.remote.list_ready() == ()

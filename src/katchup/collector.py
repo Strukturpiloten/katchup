@@ -39,6 +39,7 @@ def collect_source(storage: BtrfsStorage, transport: SSHTransport, retention: Re
             if receipt is None or remote is not None:
                 acknowledge(run)
 
+        pruned = list(history.prune(retention))
         for remote in ready.values():
             if history.receipt(remote.run_id) is not None:
                 raise CaptureError(f"source lists already collected and pruned {selector} run {remote.run_id}")
@@ -47,6 +48,6 @@ def collect_source(storage: BtrfsStorage, transport: SSHTransport, retention: Re
             run = history.publish(remote.run_id, remote.manifest_sha256)
             published.append(run.run_id)
             acknowledge(run)
+            pruned.extend(history.prune(retention))
 
-        pruned = history.prune(retention)
-    return CollectionResult(tuple(published), tuple(acknowledged), pruned)
+    return CollectionResult(tuple(published), tuple(acknowledged), tuple(pruned))
