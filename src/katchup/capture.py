@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import platform
 from collections.abc import Callable
+from contextlib import ExitStack
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from uuid import uuid4
@@ -22,7 +23,7 @@ from katchup.capture_fs import (
     read_mounts,
 )
 from katchup.capture_volume import capture_volume
-from katchup.config import Capture, Config, Database, Volume
+from katchup.config import Capture, Config, Database, Host, Source, Volume
 from katchup.manifest import (
     Component,
     ComponentResult,
@@ -35,7 +36,15 @@ from katchup.manifest import (
 )
 from katchup.selection import PathSelection, resolve_selection
 from katchup.snapshot import btrfs, remove_snapshots, take_snapshot, utc_now
-from katchup.spool import ReadyRun, SourceSpool, directory_lock, remove_tree
+from katchup.spool import (
+    DirectoryBusy,
+    ReadyRun,
+    RequestStatus,
+    SourceSpool,
+    directory_lock,
+    remove_tree,
+    validate_request_id,
+)
 
 DEFAULT_MAX_PENDING = 3
 
@@ -170,6 +179,10 @@ class CaptureResult:
     recovered_partial: int
 
 
+class _BacklogFull(CaptureError):
+    """A new capture would exceed the pending-ready limit."""
+
+
 def capture_source(
     config: Config,
     selector: str,
@@ -183,6 +196,52 @@ def capture_source(
     spool = SourceSpool(config, selector)
     if max_pending < 1:
         raise ValueError("pending limit must be at least 1")
+    scratch_roots = _capture_scratch(host, spool)
+    spool.prepare()
+    with directory_lock(spool.path) as lock_fd:
+        return _capture_locked(
+            spool, host, source, lock_fd, scratch_roots, database_capture, volume_capture,
+            max_pending,
+        )
+
+
+def capture_request(
+    config: Config,
+    selector: str,
+    request_id: str,
+    *,
+    database_capture: DatabaseCapture | None = None,
+    volume_capture: VolumeCapture | None = capture_volume,
+    max_pending: int = DEFAULT_MAX_PENDING,
+) -> RequestStatus:
+    """Capture in the foreground or return the result of an earlier attempt."""
+    validate_request_id(request_id)
+    if max_pending < 1:
+        raise ValueError("pending limit must be at least 1")
+    host, source = config.source(selector)
+    spool = SourceSpool(config, selector)
+    spool.prepare()
+    with ExitStack() as stack:
+        try:
+            lock_fd = stack.enter_context(directory_lock(spool.path))
+        except DirectoryBusy:
+            return spool.observe_request(request_id, busy=True)
+        previous = spool.observe_request(request_id, busy=False)
+        if previous.status in {"ready", "acknowledged"}:
+            return previous
+        try:
+            result = _capture_locked(
+                spool, host, source, lock_fd, _capture_scratch(host, spool),
+                database_capture, volume_capture, max_pending, request_id=request_id,
+            )
+        except _BacklogFull:
+            return RequestStatus(selector, request_id, "backlog_full")
+        return RequestStatus(
+            selector, request_id, "ready", result.run.manifest["run_id"], result.run.manifest_sha256,
+        )
+
+
+def _capture_scratch(host: Host, spool: SourceSpool) -> frozenset[PurePosixPath]:
     components = (
         component
         for configured_source in host.sources.values()
@@ -202,86 +261,100 @@ def capture_source(
                 check_private_overlap(spool_selection, scratch, mounts, "snapshot scratch")
             except CaptureError:
                 raise CaptureError(f"snapshot scratch {scratch} overlaps the internal spool") from None
-    spool.prepare()
-    with directory_lock(spool.path) as lock_fd:
-        partial = tuple(spool.partial.iterdir())
-        for abandoned in partial:
-            remove_snapshots(abandoned, lock_fd)
-            remove_tree(abandoned)
-        fsync_directory(spool.partial)
-        ready_count = len(spool.list_ready())
-        if ready_count >= max_pending:
-            raise CaptureError(
-                f"{selector} has {ready_count} unacknowledged ready runs "
-                f"(limit {max_pending}); resume collection before capturing again"
+    return scratch_roots
+
+
+def _capture_locked(
+    spool: SourceSpool,
+    host: Host,
+    source: Source,
+    lock_fd: int,
+    scratch_roots: frozenset[PurePosixPath],
+    database_capture: DatabaseCapture | None,
+    volume_capture: VolumeCapture | None,
+    max_pending: int,
+    *,
+    request_id: str | None = None,
+) -> CaptureResult:
+    selector = spool.selector
+    partial = tuple(spool.partial.iterdir())
+    for abandoned in partial:
+        remove_snapshots(abandoned, lock_fd)
+        remove_tree(abandoned)
+    fsync_directory(spool.partial)
+    ready_count = len(spool.list_ready())
+    if ready_count >= max_pending:
+        raise _BacklogFull(
+            f"{selector} has {ready_count} unacknowledged ready runs "
+            f"(limit {max_pending}); resume collection before capturing again"
+        )
+    if scratch_roots:
+        mounts = read_mounts()
+        for configured_name, configured_source in host.sources.items():
+            for component_name, tree in configured_source.files.items():
+                for scratch in sorted(scratch_roots):
+                    try:
+                        check_private_overlap(tree.selection, scratch, mounts, "snapshot scratch")
+                    except CaptureError as exc:
+                        host_name = selector.split("/")[0]
+                        raise CaptureError(
+                            f"{host_name}/{configured_name} files/{component_name}: {exc}"
+                        ) from None
+
+    run_id = uuid4().hex if request_id is None else spool.reserve_request(request_id)
+    path = spool.partial / run_id
+    path.mkdir(mode=0o700)
+    fsync_directory(spool.partial)
+    run = _Run(path, spool.root, lock_fd, scratch_roots)
+    started_at = utc_now()
+    components: list[Component] = []
+
+    def contribute(kind, name, provider, *args) -> None:
+        directory = path / "components" / kind / name
+        directory.mkdir(parents=True, mode=0o700)
+        started = utc_now()
+        try:
+            if provider is None:
+                raise CaptureError("capture contributor is unavailable")
+            result = provider(ComponentWork(directory, run), *args)
+            finished = utc_now()
+            artifacts = describe_payloads(
+                path, directory, path / "verification" / kind / name, result.payloads
             )
-        if scratch_roots:
-            mounts = read_mounts()
-            for configured_name, configured_source in host.sources.items():
-                for component_name, tree in configured_source.files.items():
-                    for scratch in sorted(scratch_roots):
-                        try:
-                            check_private_overlap(tree.selection, scratch, mounts, "snapshot scratch")
-                        except CaptureError as exc:
-                            host_name = selector.split("/")[0]
-                            raise CaptureError(
-                                f"{host_name}/{configured_name} files/{component_name}: {exc}"
-                            ) from None
+        except (CaptureError, OSError) as exc:
+            raise CaptureError(f"{kind}/{name}: {exc}") from None
+        components.append({
+            "kind": kind, "name": name, "format": result.format,
+            "started_at": result.started_at or started,
+            "finished_at": result.finished_at or finished,
+            "selection": result.selection, "tools": result.tools,
+            "details": result.details, "artifacts": artifacts,
+        })
 
-        run_id = uuid4().hex
-        path = spool.partial / run_id
-        path.mkdir(mode=0o700)
+    for name, database in source.databases.items():
+        contribute("databases", name, database_capture, database)
+    for name, tree in source.files.items():
+        contribute("files", name, ComponentWork.capture_tree, tree.selection, tree.create.capture)
+    for name, volume in source.volumes.items():
+        contribute("volumes", name, volume_capture, volume)
+    remove_snapshots(path, lock_fd)
+    for parent in (path / "components", path / "verification"):
+        if parent.exists():
+            for kind in parent.iterdir():
+                for directory in kind.iterdir():
+                    fsync_directory(directory)
+                fsync_directory(kind)
+            fsync_directory(parent)
+    manifest: Manifest = {
+        "version": 1, "selector": selector, "run_id": run_id,
+        "started_at": started_at, "finished_at": utc_now(), "components": components,
+    }
+    checksum = digest(write_json(path / "manifest.json", manifest))
+    fsync_directory(path)
+    with directory_lock(spool.ready, blocking=True):
+        destination = spool.ready / run_id
+        path.rename(destination)
+        fsync_directory(spool.ready)
         fsync_directory(spool.partial)
-        run = _Run(path, spool.root, lock_fd, scratch_roots)
-        started_at = utc_now()
-        components: list[Component] = []
-
-        def contribute(kind, name, provider, *args) -> None:
-            directory = path / "components" / kind / name
-            directory.mkdir(parents=True, mode=0o700)
-            started = utc_now()
-            try:
-                if provider is None:
-                    raise CaptureError("capture contributor is unavailable")
-                result = provider(ComponentWork(directory, run), *args)
-                finished = utc_now()
-                artifacts = describe_payloads(
-                    path, directory, path / "verification" / kind / name, result.payloads
-                )
-            except (CaptureError, OSError) as exc:
-                raise CaptureError(f"{kind}/{name}: {exc}") from None
-            components.append({
-                "kind": kind, "name": name, "format": result.format,
-                "started_at": result.started_at or started,
-                "finished_at": result.finished_at or finished,
-                "selection": result.selection, "tools": result.tools,
-                "details": result.details, "artifacts": artifacts,
-            })
-
-        for name, database in source.databases.items():
-            contribute("databases", name, database_capture, database)
-        for name, tree in source.files.items():
-            contribute("files", name, ComponentWork.capture_tree, tree.selection, tree.create.capture)
-        for name, volume in source.volumes.items():
-            contribute("volumes", name, volume_capture, volume)
-        remove_snapshots(path, lock_fd)
-        for parent in (path / "components", path / "verification"):
-            if parent.exists():
-                for kind in parent.iterdir():
-                    for directory in kind.iterdir():
-                        fsync_directory(directory)
-                    fsync_directory(kind)
-                fsync_directory(parent)
-        manifest: Manifest = {
-            "version": 1, "selector": selector, "run_id": run_id,
-            "started_at": started_at, "finished_at": utc_now(), "components": components,
-        }
-        checksum = digest(write_json(path / "manifest.json", manifest))
-        fsync_directory(path)
-        with directory_lock(spool.ready, blocking=True):
-            destination = spool.ready / run_id
-            path.rename(destination)
-            fsync_directory(spool.ready)
-            fsync_directory(spool.partial)
-            ready_count = len(tuple(spool.ready.iterdir()))
-        return CaptureResult(ReadyRun(destination, manifest, checksum), ready_count, len(partial))
+        ready_count = len(tuple(spool.ready.iterdir()))
+    return CaptureResult(ReadyRun(destination, manifest, checksum), ready_count, len(partial))

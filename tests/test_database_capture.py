@@ -116,7 +116,8 @@ raise SystemExit({exit_code})
     assert state["partial"] == 1 and state["runs"] == []
 
 
-def test_export_keeps_lock_after_parent_sigkill(tmp_path, monkeypatch):
+@pytest.mark.parametrize("requested", [False, True])
+def test_export_keeps_lock_after_parent_sigkill(tmp_path, monkeypatch, requested):
     started = tmp_path / "export-started"
     released = tmp_path / "release-export"
     executable(tmp_path, "mariadb-dump", f"""
@@ -136,7 +137,11 @@ else:
 print('-- Dump completed on 2026-01-01 00:00:00')
 """, monkeypatch)
     config = configure(tmp_path, "mariadb", {})
-    with subprocess.Popen([CLI, "--config", config, "capture", SELECTOR]) as process:
+    request_id = "1" * 32
+    arguments = (
+        ("capture-spool", "request", SELECTOR, request_id) if requested else ("capture", SELECTOR)
+    )
+    with subprocess.Popen([CLI, "--config", config, *arguments]) as process:
         try:
             deadline = monotonic() + 5
             while not started.exists() and process.poll() is None and monotonic() < deadline:
@@ -146,11 +151,17 @@ print('-- Dump completed on 2026-01-01 00:00:00')
             active, = spool.iterdir()
             dump = active / "components" / "databases" / "fixture" / ".database.sql.partial"
             initial = dump.read_bytes()
+            if requested:
+                concurrent = command(CLI, "--config", config, *arguments, "--output", "json")
+                assert json.loads(concurrent.stdout)["status"] == "busy"
             process.kill()
             assert process.wait(timeout=5) == -signal.SIGKILL
 
-            blocked = capture(config, check=False)
-            assert blocked.returncode == 1 and b"already running" in blocked.stderr
+            blocked = command(CLI, "--config", config, *arguments, "--output", "json", check=False)
+            if requested:
+                assert json.loads(blocked.stdout)["status"] == "busy"
+            else:
+                assert blocked.returncode == 1 and b"already running" in blocked.stderr
             assert list(spool.iterdir()) == [active]
             assert dump.read_bytes() == initial
             assert listing(config)["runs"] == []
@@ -161,9 +172,16 @@ print('-- Dump completed on 2026-01-01 00:00:00')
 
     deadline = monotonic() + 5
     while monotonic() < deadline:
-        retry = capture(config, check=False)
+        retry = command(CLI, "--config", config, *arguments, "--output", "json", check=False)
         if retry.returncode == 0:
-            assert json.loads(retry.stdout)["recovered_partial"] == 1
+            result = json.loads(retry.stdout)
+            if requested and result["status"] == "busy":
+                sleep(0.05)
+                continue
+            if requested:
+                assert result["status"] == "ready" and result["run_id"] == active.name
+            else:
+                assert result["recovered_partial"] == 1
             break
         assert b"already running" in retry.stderr
         sleep(0.05)
