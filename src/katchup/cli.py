@@ -7,17 +7,19 @@ from typing import Annotated
 import typer
 from rich.table import Table
 from rich.text import Text
+from typer.completion import completion_init
 from typer.core import TyperGroup
 
 from katchup.capture_cli import capture, spool_app
 from katchup.collect_cli import collect
+from katchup.completion_cli import completion_app, legacy_install, legacy_show
 from katchup.config import default_config_path
 from katchup.diagnostics import Operation, check_tools
-from katchup.install import install_launcher
 from katchup.plan_cli import plan
 from katchup.rendering import OutputFormat, Renderer
 from katchup.report_cli import backups, inventory, status
 from katchup.restore_cli import restore
+from katchup.self_cli import self_app
 
 
 class AlphabeticalGroup(TyperGroup):
@@ -33,12 +35,10 @@ app = typer.Typer(
     context_settings={"help_option_names": ["-h", "--help"]},
     rich_markup_mode=None,
     pretty_exceptions_show_locals=False,
+    add_completion=False,
 )
-self_app = typer.Typer(
-    help="Manage this installation.",
-    cls=AlphabeticalGroup,
-    no_args_is_help=True,
-)
+# Keep the completion protocol used by existing scripts when hiding Typer's installer flags.
+completion_init()
 
 
 @dataclass(frozen=True)
@@ -55,6 +55,12 @@ def configure(
         typer.Option("--config", envvar="KATCHUP_CONFIG", help="Global YAML configuration path."),
     ] = None,
     no_color: Annotated[bool, typer.Option("--no-color", help="Disable output colors.")] = False,
+    install_completion: Annotated[
+        bool, typer.Option("--install-completion", hidden=True, is_eager=True, callback=legacy_install),
+    ] = False,
+    show_completion: Annotated[
+        bool, typer.Option("--show-completion", hidden=True, is_eager=True, callback=legacy_show),
+    ] = False,
 ) -> None:
     ctx.obj = CLIContext(
         config.expanduser() if config is not None else default_config_path(),
@@ -94,18 +100,5 @@ app.command()(capture)
 app.command()(collect)
 app.command()(restore)
 app.add_typer(spool_app, name="capture-spool")
-app.add_typer(self_app, name="self")
-
-
-@self_app.command()
-def install(
-    ctx: typer.Context,
-    bin_dir: Annotated[Path | None, typer.Option(help="User-local bin directory.")] = None,
-) -> None:
-    """Link the prepared console script into your user-local bin directory."""
-    try:
-        path = install_launcher(bin_dir if bin_dir is not None else Path.home() / ".local/bin")
-    except OSError as exc:
-        ctx.obj.renderer.error(str(exc))
-        raise typer.Exit(1) from exc
-    ctx.obj.renderer.stdout.print(Text(f"Installed {path}"))
+app.add_typer(self_app, name="self", cls=AlphabeticalGroup)
+app.add_typer(completion_app, name="completion", cls=AlphabeticalGroup)

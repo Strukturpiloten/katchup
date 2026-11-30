@@ -84,17 +84,20 @@ def test_config_path_precedence(monkeypatch, tmp_path):
 
 
 def test_completion(monkeypatch):
-    monkeypatch.setenv("_TYPER_COMPLETE_TEST_DISABLE_SHELL_DETECTION", "1")
-    result = runner.invoke(app, ["--show-completion", "bash"], prog_name="katchup")
+    monkeypatch.setattr("katchup.shell_setup._get_shell_name", lambda: "bash")
+    result = runner.invoke(app, ["completion", "show", "bash"], prog_name="katchup")
     assert result.exit_code == 0
     assert "_KATCHUP_COMPLETE" in result.stdout
     assert "complete -o default -F _katchup_completion katchup" in result.stdout
+    legacy = runner.invoke(app, ["--show-completion"], prog_name="katchup")
+    assert legacy.exit_code == 0
+    assert legacy.stdout == result.stdout
 
 
 def test_user_launcher_runs_with_empty_path(monkeypatch, tmp_path):
     monkeypatch.setenv("HOME", str(tmp_path))
     for _ in range(2):
-        result = runner.invoke(app, ["self", "install"])
+        result = runner.invoke(app, ["self", "install", "bash", "--yes"])
         assert result.exit_code == 0, result.output
     launcher = tmp_path / ".local/bin/katchup"
     assert launcher.is_symlink()
@@ -120,11 +123,13 @@ def test_user_launcher_runs_with_empty_path(monkeypatch, tmp_path):
     assert json.loads(result.stdout) == {"operation": "capture-stage", "ok": True, "tools": []}
 
 
-def test_user_launcher_preserves_existing_executable(tmp_path):
+def test_user_launcher_preserves_existing_executable(monkeypatch, tmp_path):
+    monkeypatch.setenv("HOME", str(tmp_path))
     launcher = tmp_path / "katchup"
     launcher.write_text("preexisting")
-    result = runner.invoke(app, ["self", "install", "--bin-dir", str(tmp_path)])
+    result = runner.invoke(app, ["self", "install", "bash", "--bin-dir", str(tmp_path), "--yes"])
     assert result.exit_code == 1
     assert result.stdout == ""
     assert "already exists" in result.stderr
     assert launcher.read_text() == "preexisting"
+    assert not (tmp_path / ".bashrc").exists()
