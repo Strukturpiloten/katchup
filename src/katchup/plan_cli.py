@@ -13,6 +13,8 @@ from katchup.rendering import OutputFormat
 def _backend(capture: CapturePlan) -> str:
     backend = capture["backend"]
     boundary = capture["subvolume"]
+    if "scratch" in capture:
+        return f"{backend} ({boundary}, scratch {capture['scratch']})"
     return f"{backend} ({boundary})" if boundary is not None else backend
 
 

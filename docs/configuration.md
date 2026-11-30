@@ -30,7 +30,7 @@ Each source declares one or more components under `files`, `databases`, or `volu
 | Capture backend | Settings |
 | --- | --- |
 | `staging` (the default) | Uses directory staging. |
-| `btrfs` | Requires `subvolume`, the absolute snapshot boundary on the source host. |
+| `btrfs` | Requires `subvolume`, the absolute snapshot boundary on the source host. If the spool is on another filesystem, set `scratch` to a private absolute directory on the subvolume's Btrfs filesystem. |
 
 ## File trees
 

@@ -35,6 +35,7 @@ class Storage:
 class Capture:
     backend: str
     subvolume: PurePosixPath | None = None
+    scratch: PurePosixPath | None = None
 
 
 @dataclass(frozen=True)
@@ -282,12 +283,14 @@ def _version(node: _Node) -> int:
 
 
 def _capture(node: _Node) -> Capture:
-    node.mapping("backend", "subvolume")
+    fields = node.mapping("backend", "subvolume", "scratch")
     backend = node.get("backend").choice("btrfs", "staging")
     if backend == "btrfs":
-        return Capture(backend, node.get("subvolume").path())
-    if "subvolume" in node.mapping():
-        raise node.error("subvolume requires the btrfs capture backend")
+        scratch = node.get("scratch").path(allow_root=False) if "scratch" in fields else None
+        return Capture(backend, node.get("subvolume").path(), scratch)
+    for field in ("subvolume", "scratch"):
+        if field in fields:
+            raise node.error(f"{field} requires the btrfs capture backend")
     return Capture(backend)
 
 

@@ -2,8 +2,8 @@
 
 Katchup's v1 workflow captures application files, databases, and volumes on a
 source host. A collector pulls completed runs over SSH and keeps restore points
-on Btrfs. This foundation provides the installer, CLI, and prerequisite checks.
-Planning, capture, collection, and restore are tracked in the
+on Btrfs. This repository provides the installer, CLI, prerequisite checks,
+planning, and source-side filesystem capture. Follow the
 [v1 workflow issue](https://github.com/Strukturpiloten/katchup/issues/1).
 
 ## Install on the collector or source host
@@ -70,14 +70,13 @@ operation for a single JSON report on stdout, including when tools are missing.
 
 Provision dependencies before enabling the job. Run the prepared console script
 by absolute path under the capture account. Set the job's `PATH` to include
-any operation-specific external tools. Here is a runnable foundation-era
-invocation with synthetic paths.
+any operation-specific external tools.
 
 ```sh
 /home/example/.local/bin/katchup --config /home/example/.config/katchup/config.yaml doctor capture-stage
 ```
 
-When capture is available, the corresponding job command will be:
+Schedule the capture job for a configured source:
 
 ```sh
 /home/example/.local/bin/katchup --config /home/example/.config/katchup/config.yaml capture demo/site
@@ -86,6 +85,8 @@ When capture is available, the corresponding job command will be:
 Both invocations use the prepared environment directly. No shell activation or
 dependency synchronization runs in the job. See `examples/config.yaml` and
 `examples/hosts/demo.yaml` for an illustrative global and host configuration.
+See [Source capture](docs/capture.md) for the spool, collection handoff, and
+manifest format.
 
 ## Development
 

@@ -34,7 +34,9 @@ class PathSelection:
 
     def contains(self, path: PurePosixPath) -> bool:
         """Test lexical membership. Filesystem traversal must also honor links."""
-        path = source_path(str(path))
+        if not path.is_absolute() or ".." in path.parts:
+            raise ValueError("expected an absolute path without parent traversal")
+        path = PurePosixPath("/", *path.parts[1:])
         return any(path.is_relative_to(root) for root in self.roots) and not any(
             path.is_relative_to(exclusion) for exclusion in self.exclusions
         )
