@@ -81,14 +81,14 @@ def test_install_and_remove_in_real_shell(operator, shell, tmp_path, monkeypatch
     verified = subprocess.run(
         [executable, "-ic", "katchup --help && " + complete],
         cwd=tmp_path, env={**os.environ, "PATH": "/usr/bin:/bin", "TERM": "xterm"},
-        stdin=subprocess.DEVNULL, capture_output=True, text=True, check=True,
+        stdin=subprocess.DEVNULL, capture_output=True, text=True, check=True, timeout=15,
     )
     assert "Usage: katchup " in verified.stdout
     assert "demo/site" in verified.stdout
 
     named_install = subprocess.run(
         [launcher, "completion", "install", shell, "--yes"], cwd=tmp_path,
-        capture_output=True, text=True, check=True,
+        capture_output=True, text=True, check=True, timeout=15,
     )
     assert "already installed" in named_install.stdout
     with startup.open("ab") as stream:
