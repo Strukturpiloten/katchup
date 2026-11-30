@@ -8,6 +8,7 @@ import typer
 from rich.text import Text
 
 from katchup.capture import DEFAULT_MAX_PENDING, capture_source
+from katchup.capture_db import capture_database
 from katchup.capture_fs import CaptureError
 from katchup.config import ConfigError, load_config
 from katchup.rendering import OutputFormat
@@ -34,7 +35,10 @@ def capture(
     previous = getsignal(SIGTERM)
     signal(SIGTERM, _interrupt)
     try:
-        result = capture_source(load_config(ctx.obj.config_path), selector, max_pending=max_pending)
+        result = capture_source(
+            load_config(ctx.obj.config_path), selector,
+            database_capture=capture_database, max_pending=max_pending,
+        )
     except (ConfigError, CaptureError, OSError) as error:
         ctx.obj.renderer.error(str(error))
         raise typer.Exit(1) from None
