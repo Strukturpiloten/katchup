@@ -14,7 +14,7 @@ from katchup.config import Retention
 from katchup.manifest import Manifest, fsync_directory, write_json
 from katchup.run_verification import IDENTIFIER, RUN_ID, SHA256, read_manifest, read_regular, verify_run
 from katchup.snapshot import btrfs
-from katchup.spool import directory_lock, private_directory
+from katchup.spool import DirectoryBusy, directory_lock, private_directory
 
 
 @dataclass(frozen=True)
@@ -60,6 +60,22 @@ class BtrfsStorage:
         if fsid is None:
             raise CaptureError(f"collector storage must be on Btrfs at {self.root}")
         return fsid, mount
+
+    @contextmanager
+    def backup_lock(self) -> Iterator[tuple[Path, int]]:
+        """Lock the backup sequence shared by all selectors in this storage."""
+        private_directory(self.root, create=True)
+        filesystem = self._filesystem()
+        state = self.root / ".backup"
+        private_directory(state, create=True)
+        with ExitStack() as stack:
+            try:
+                fd = stack.enter_context(directory_lock(state))
+            except DirectoryBusy:
+                raise CaptureError(f"another backup is already running for {self.root}") from None
+            if (btrfs_filesystem_id(fd), mount_id(fd)) != filesystem:
+                raise CaptureError(f"unexpected mount in collector backup state at {state}")
+            yield state, fd
 
     @contextmanager
     def source(
@@ -145,16 +161,17 @@ class SourceHistory:
     def _btrfs(self, *args: str | Path) -> str:
         return btrfs(*args, pass_fds=(self.lock_fd,))
 
-    def _subvolume(self, path: Path, *, readonly: bool) -> bool:
+    def _subvolume(self, path: Path, *, readonly: bool | None) -> bool:
         try:
             with open_directory(path) as fd:
                 if os.fstat(fd).st_ino != 256 or mount_id(fd) != mount_id(self.lock_fd):
                     raise CaptureError(f"expected a local Btrfs subvolume at {path}")
         except FileNotFoundError:
             return False
-        expected = "ro=true" if readonly else "ro=false"
-        if self._btrfs("property", "get", "-ts", path, "ro") != expected:
-            raise CaptureError(f"unexpected Btrfs read-only property at {path}")
+        if readonly is not None:
+            expected = "ro=true" if readonly else "ro=false"
+            if self._btrfs("property", "get", "-ts", path, "ro") != expected:
+                raise CaptureError(f"unexpected Btrfs read-only property at {path}")
         return True
 
     def read(self, run_id: str) -> RetainedRun | None:
@@ -299,8 +316,13 @@ class SourceHistory:
             raise CaptureError(f"missing local receipt for pruned {self.selector} run {run_id}")
         private_directory(container, create=False)
         path = container / "snapshot"
-        if self._subvolume(path, readonly=True):
+        if self._subvolume(path, readonly=None):
             read_manifest(path, self.selector, run_id, receipt)
+            # Commit the move out of published history before removing the
+            # read-only flag. Btrfs requires a writable subvolume for
+            # unprivileged deletion, and a retry can find it in either state.
+            self.sync()
+            self._btrfs("property", "set", "-ts", path, "ro", "false")
             self._btrfs("subvolume", "delete", "--commit-after", path)
 
     def prune(self, retention: Retention) -> tuple[str, ...]:

@@ -10,7 +10,7 @@ from rich.text import Text
 from katchup.capture_fs import CaptureError
 from katchup.collector import collect_source
 from katchup.completion import complete_selector
-from katchup.config import ConfigError, load_config
+from katchup.config import ConfigError, configured_selectors, load_config
 from katchup.rendering import OutputFormat
 from katchup.storage import BtrfsStorage
 from katchup.transport import SSHTransport
@@ -40,9 +40,7 @@ def collect(
         config = load_config(ctx.obj.config_path)
         if selector is not None:
             config.source(selector)
-        selectors = [selector] if selector is not None else [
-            f"{host_id}/{source_id}" for host_id, host in config.hosts.items() for source_id in host.sources
-        ]
+        selectors = (selector,) if selector is not None else configured_selectors(config)
         storage = BtrfsStorage(config.storage.path)
         for name in selectors:
             host, source = config.source(name)

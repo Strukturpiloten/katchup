@@ -251,9 +251,10 @@ class _Node:
             raise self.error("expected a path below the filesystem root")
         return path
 
-    def named[T](self, parse: Callable[[Self], T]) -> Mapping[str, T]:
+    def named[T](self, parse: Callable[[Self], T], *, declaration_order: bool = False) -> Mapping[str, T]:
         entries = {}
-        for name in sorted(self.mapping()):
+        names = self.mapping()
+        for name in names if declaration_order else sorted(names):
             if not _valid_identity(name):
                 raise self.error("invalid key; expected an identifier")
             entries[name] = parse(self.get(name))
@@ -448,7 +449,7 @@ def _host(path: Path, host_id: str, retention: Retention) -> Host:
     return Host(
         ssh_alias=node.get("ssh_alias").identifier(),
         spool=spool,
-        sources=node.get("sources").named(lambda source: _source(source, spool, retention)),
+        sources=node.get("sources").named(lambda source: _source(source, spool, retention), declaration_order=True),
     )
 
 
@@ -496,5 +497,5 @@ def load_config(path: Path) -> Config:
             raise entry.error("duplicate host configuration file")
         host_paths[host_id] = host_path
         resolved_paths.add(resolved)
-    hosts = {host_id: _host(host_paths[host_id], host_id, policy) for host_id in sorted(host_paths)}
+    hosts = {host_id: _host(host_path, host_id, policy) for host_id, host_path in host_paths.items()}
     return Config(version, local, policy, MappingProxyType(hosts))

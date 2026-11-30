@@ -98,11 +98,13 @@ key-based access. Run the tool check under the collector account.
 
 ```sh
 katchup doctor collect --output json
-katchup collect demo/site --output json
+katchup backup demo/site --output json
 ```
 
-See [Collection and local history](docs/collection.md) for SSH setup, retry
-behavior, and retention.
+Run `katchup backup` without a selector to capture and collect all configured
+sources in order. Use `katchup collect` to pull already captured runs.
+See [Collection and local history](docs/collection.md) for SSH setup,
+journaled retries, and retention.
 
 Run `katchup inventory` for configured sources, `katchup backups` for
 retained restore points, and `katchup status` for collection progress.
@@ -133,15 +135,16 @@ operation for a single JSON report on stdout, including when tools are missing.
 
 ## Scheduler invocation
 
-Provision dependencies before enabling the job. Run the prepared console script
-by absolute path under the capture account. Set the job's `PATH` to include
-any operation-specific external tools.
+For managed backups, schedule the absolute launcher on the backup host under
+the collector account. Provision key-based SSH access and give the job a
+`PATH` containing OpenSSH, rsync and Btrfs tools.
 
 ```sh
-/home/example/.local/bin/katchup --config /home/example/.config/katchup/config.yaml doctor capture-stage
+/home/example/.local/bin/katchup --config /home/example/.config/katchup/config.yaml backup
 ```
 
-Schedule the capture job for a configured source:
+For standalone capture, schedule the command on the source host under the
+source capture account. Set the job's `PATH` to include the capture tools.
 
 ```sh
 /home/example/.local/bin/katchup --config /home/example/.config/katchup/config.yaml capture demo/site
