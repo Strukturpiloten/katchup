@@ -10,3 +10,35 @@ sources:
         exclude: [content/uploads/previews]
         restore:
           mode: overwrite
+    databases:
+      records:
+        engine: postgresql
+        create:
+          database: example_records
+          container: example-db
+          user: example_export
+          credentials:
+            scope: container
+            path: /run/example-capture/pgpass
+        restore:
+          database: example_records_recovered
+          user: example_import
+          credentials:
+            scope: host
+            path: /run/example-restore/pgpass
+    volumes:
+      documents:
+        engine: podman
+        name: example_documents
+        create:
+          method: filesystem
+          capture:
+            backend: btrfs
+            subvolume: /srv/example-volumes
+        restore:
+          mode: require-empty
+      static:
+        engine: podman
+        name: example_static
+        create:
+          method: podman-export

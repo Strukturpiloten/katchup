@@ -1,0 +1,76 @@
+# Version 1 configuration
+
+Start with [examples/config.yaml](../examples/config.yaml) and [examples/hosts/demo.yaml](../examples/hosts/demo.yaml). Both documents use `version: 1` and UTF-8 YAML. Use unique string keys and the fields described below.
+
+```sh
+katchup --config examples/config.yaml plan demo/site
+katchup --config examples/config.yaml plan demo/site --output json
+```
+
+`--config` goes before the command. Its default comes from `KATCHUP_CONFIG`, then `$XDG_CONFIG_HOME/katchup/config.yaml` or `~/.config/katchup/config.yaml`. Planning reads the global file and all referenced host files. It reports effective paths and methods without connecting to a source host, reading credentials, or looking at backup data. A configuration error exits with status 1 and a diagnostic on standard error. Mounts, nested subvolumes, volume mountpoints, credential permissions, and the types of selected paths require checks on the machine that performs the operation.
+
+## Global file
+
+| Field | Meaning |
+| --- | --- |
+| `version` | Required integer `1`. |
+| `host_files` | Required list of `.yaml` or `.yml` files. Relative references start in the global file's directory. |
+| `storage.backend` | Required. Version 1 uses `btrfs` on the collector. |
+| `storage.path` | Required absolute directory for collector history. |
+| `retention.daily`, `weekly`, `monthly` | Optional counts by period. Defaults are 7, 4, and 12. A count of zero disables that tier. |
+
+## Host file
+
+A host declares `version: 1`, a key-authenticated OpenSSH `ssh_alias`, the absolute `spool` path on the source host, and a `sources` mapping. Use a private spool outside served and selected content.
+
+The filename stem and the source mapping key form the selector. For example, the entry `site` in `hosts/demo.yaml` is `demo/site`. The selector stays the same when an SSH alias, path, or container name changes. Host stems must be unique, including across directories and extensions. Identifiers for hosts, sources, and components are case sensitive. Start with an ASCII letter, digit, or underscore. The rest may also contain a dot or hyphen. Component names are scoped to their type.
+
+Each source declares one or more components under `files`, `databases`, or `volumes`. The optional source-level `capture` supplies defaults to file trees and filesystem volumes:
+
+| Capture backend | Settings |
+| --- | --- |
+| `staging` (the default) | Uses directory staging. |
+| `btrfs` | Requires `subvolume`, the absolute snapshot boundary on the source host. |
+
+## File trees
+
+Each entry under `files` requires an absolute `path` on the source host. Relative entries in `include` and `exclude` start at that base. Absolute entries refer to the source host's root. Paths are literal, including wildcard characters if present. Use `assets` to select that entry and its descendants. The sibling `assets-old` is separate. Dotfiles are included by the same rules as other entries.
+
+Omit `include` to select the whole base tree. An explicit include must be a nonempty list. Exclusions take precedence over every include and apply recursively. If exclusions cover every include, the effective selection is empty. Paths that repeat or are already covered by a parent root collapse to a single root. Distinct absolute roots with the same basename remain distinct. Btrfs capture requires every effective root to fall inside its configured subvolume.
+
+Path normalization removes repeated separators and `.` segments. Parent traversal with `..` is invalid. Selection treats a symlink as a leaf and rejects traversal through symlink ancestors when inspecting the filesystem. Capture and restore must enforce the same rule during filesystem I/O.
+
+`create.method` defaults to `filesystem`. A file tree can supply its own `create.capture` to select a different backend or subvolume. `restore.mode` accepts `overwrite` (the default) or `mirror`. An optional absolute `restore.path` remaps the base on the destination host. A tree with selected roots outside its base must use its original paths.
+
+## Databases
+
+Each entry under `databases` declares its engine and a `create` mapping with the database name. Set an optional `container` to execute the client in that Podman container. Without a container, the client runs on the host for the operation. An endpoint can also declare `host`, `port`, and `user` for client connection settings.
+
+| Engine | `create.method` | Additional capture options | `restore.method` |
+| --- | --- | --- | --- |
+| `mariadb` | `mariadb-dump` | Boolean `routines` and `events`, default false | `mariadb` |
+| `postgresql` | `pg_dump` | Boolean `globals`, default false | `pg_restore` |
+
+The method names shown are the defaults for their engines. The `restore` mapping accepts independent endpoint settings. The database name defaults to the capture database name. Supply destination connection settings explicitly when needed. `restore.mode` defaults to `require-empty` and also accepts `replace`.
+
+### Credential files
+
+Declare a reference separately under `create.credentials` or `restore.credentials`. Each reference has a `scope` of `host` or `container` and an absolute `path` in that execution context. For capture, `host` refers to the source host. For restore, it refers to the host running the restore client. A `container` reference requires the named container in the same phase.
+
+Use a private, client-native credentials file, such as a MariaDB option file or a PostgreSQL password file. Keep passwords and private keys in protected files or OpenSSH configuration outside katchup YAML. Operations must keep secret contents out of process arguments, manifests, and diagnostics. The planner omits credential paths from both output formats.
+
+## Named volumes
+
+Each entry under `volumes` declares an `engine`, a runtime `name`, and a `create.method`.
+
+| Engine | Capture method | Settings |
+| --- | --- | --- |
+| `podman` | `podman-export` | Native archive. |
+| `podman` | `filesystem` | Inherits source capture or uses its own `create.capture`. |
+| `docker` | `filesystem` | Requires `staging` for capture through a runtime-mounted view. |
+
+`restore.name` defaults to the configured volume name. `restore.mode` defaults to `require-empty`. Podman accepts `merge` for archives. Filesystem trees allow `overwrite` and `mirror`. Restore checks the mode against the saved format, which can differ from the current capture method.
+
+## Python interface
+
+Operations can use `katchup.config.load_config(path)` and then `config.source("demo/site")` to retrieve the host and source. They can also enumerate the read-only mappings in `config.hosts` and `host.sources`. Each file tree exposes a `PathSelection` with effective absolute `roots` and `exclusions`. Use `contains` for lexical membership and `inspect_root` on the source host for no-follow root inspection. `katchup.plan.plan_source(config, selector)` builds the reporting payload without invoking the CLI.
