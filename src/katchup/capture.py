@@ -67,6 +67,11 @@ class ComponentWork:
     directory: Path
     _run: _Run = field(repr=False)
 
+    @property
+    def lock_fd(self) -> int:
+        """Source lock to pass to children that could outlive the capture process."""
+        return self._run.lock_fd
+
     def check_private_paths(self, selection: PathSelection) -> None:
         """Exclude overlap with the spool and every source's snapshot scratch."""
         check_private_paths(selection, read_mounts(), self._run.spool, self._run.scratch_roots)

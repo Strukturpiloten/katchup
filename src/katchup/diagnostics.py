@@ -23,7 +23,7 @@ _TOOLS = {
     Operation.CAPTURE_BTRFS: ("btrfs",),
     Operation.CAPTURE_STAGE: (),
     Operation.CAPTURE_MARIADB: ("mariadb-dump",),
-    Operation.CAPTURE_POSTGRESQL: ("pg_dump",),
+    Operation.CAPTURE_POSTGRESQL: ("pg_dump", "pg_restore"),
     Operation.CAPTURE_PODMAN: ("podman",),
     Operation.CAPTURE_DOCKER: ("docker",),
     Operation.SERVE_COLLECTION: ("rsync",),
