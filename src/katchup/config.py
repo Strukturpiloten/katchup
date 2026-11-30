@@ -295,7 +295,7 @@ def _capture_override(node: _Node, default: Capture) -> Capture:
     return _capture(node.get("capture")) if "capture" in node.mapping() else default
 
 
-def _files(node: _Node, capture: Capture) -> FileTree:
+def _files(node: _Node, capture: Capture, spool: PurePosixPath) -> FileTree:
     fields = node.mapping("path", "include", "exclude", "create", "restore")
     base = node.get("path").path()
     includes = None
@@ -303,6 +303,8 @@ def _files(node: _Node, capture: Capture) -> FileTree:
         includes = tuple(item.path(base=base) for item in node.get("include").items(nonempty=True))
     excludes = tuple(item.path(base=base) for item in node.get("exclude", []).items())
     selection = resolve_selection(base, includes, excludes)
+    if selection.contains(spool) or any(root.is_relative_to(spool) for root in selection.roots):
+        raise node.error(f"selected paths overlap the host spool {spool}")
 
     create = node.get("create", {})
     create.mapping("method", "capture")
@@ -400,10 +402,10 @@ def _volume(node: _Node, capture: Capture) -> Volume:
     return Volume(engine, name, VolumeCreate(method, effective_capture), target)
 
 
-def _source(node: _Node) -> Source:
+def _source(node: _Node, spool: PurePosixPath) -> Source:
     node.mapping("capture", "files", "databases", "volumes")
     capture = _capture_override(node, Capture("staging"))
-    files = node.get("files", {}).named(lambda entry: _files(entry, capture))
+    files = node.get("files", {}).named(lambda entry: _files(entry, capture, spool))
     databases = node.get("databases", {}).named(_database)
     volumes = node.get("volumes", {}).named(lambda entry: _volume(entry, capture))
     if not (files or databases or volumes):
@@ -415,10 +417,11 @@ def _host(path: Path, host_id: str) -> Host:
     node = _document(path, f"host {host_id}")
     _version(node)
     node.mapping("version", "ssh_alias", "spool", "sources")
+    spool = node.get("spool").path(allow_root=False)
     return Host(
         ssh_alias=node.get("ssh_alias").identifier(),
-        spool=node.get("spool").path(allow_root=False),
-        sources=node.get("sources").named(_source),
+        spool=spool,
+        sources=node.get("sources").named(lambda source: _source(source, spool)),
     )
 
 

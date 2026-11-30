@@ -17,8 +17,12 @@ def _backend(capture: CapturePlan) -> str:
 
 
 def _endpoint(endpoint: EndpointPlan) -> str:
-    executor = endpoint["container"] or endpoint["scope"]
-    return f'{endpoint["database"]} ({executor})'
+    container = endpoint["container"]
+    client = f"in container {container}" if container is not None else "on host"
+    server = endpoint["host"] or "default host"
+    if endpoint["port"] is not None:
+        server += f' port {endpoint["port"]}'
+    return f"\n          Client {client}\n          Server {server}"
 
 
 def _render(report: Plan) -> Text:
@@ -33,15 +37,17 @@ def _render(report: Plan) -> Text:
         text.append(f'\n  Restore {tree["restore_mode"]} at {tree["restore_path"]}')
     for database in report["databases"]:
         text.append(f'\n\nDatabase {database["name"]} ({database["engine"]})', style="bold")
-        capture_target = _endpoint(database["create_target"])
-        text.append(f'\n  Create  {database["create_method"]} for {capture_target}')
+        capture_target = database["create_target"]
+        text.append(f'\n  Create  {database["create_method"]} for {capture_target["database"]}')
         if database["options"]:
             text.append(" with " + ", ".join(database["options"]))
-        restore_target = _endpoint(database["restore_target"])
+        text.append(_endpoint(capture_target))
+        restore_target = database["restore_target"]
         text.append(
-            f'\n  Restore {database["restore_method"]} for {restore_target} '
+            f'\n  Restore {database["restore_method"]} for {restore_target["database"]} '
             f'({database["restore_mode"]})'
         )
+        text.append(_endpoint(restore_target))
     for volume in report["volumes"]:
         text.append(f'\n\nVolume {volume["name"]} ({volume["engine"]})', style="bold")
         text.append(f'\n  Create  {volume["create_method"]} for {volume["volume"]}')

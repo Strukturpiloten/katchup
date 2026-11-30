@@ -21,7 +21,7 @@ katchup --config examples/config.yaml plan demo/site --output json
 
 ## Host file
 
-A host declares `version: 1`, a key-authenticated OpenSSH `ssh_alias`, the absolute `spool` path on the source host, and a `sources` mapping. Use a private spool outside served and selected content.
+A host declares `version: 1`, a key-authenticated OpenSSH `ssh_alias`, the absolute `spool` path on the source host, and a `sources` mapping. Use a private spool outside served and selected content. Configuration validation rejects lexical overlap between the spool and an effective file selection after exclusions.
 
 The filename stem and the source mapping key form the selector. For example, the entry `site` in `hosts/demo.yaml` is `demo/site`. The selector stays the same when an SSH alias, path, or container name changes. Host stems must be unique, including across directories and extensions. Identifiers for hosts, sources, and components are case sensitive. Start with an ASCII letter, digit, or underscore. The rest may also contain a dot or hyphen. Component names are scoped to their type.
 
@@ -44,7 +44,7 @@ Path normalization removes repeated separators and `.` segments. Parent traversa
 
 ## Databases
 
-Each entry under `databases` declares its engine and a `create` mapping with the database name. Set an optional `container` to execute the client in that Podman container. Without a container, the client runs on the host for the operation. An endpoint can also declare `host`, `port`, and `user` for client connection settings.
+Each entry under `databases` declares its engine and a `create` mapping with the database name. Set an optional `container` to execute the client in that Podman container. Without a container, the client runs on the host for the operation. An endpoint can also declare `host`, `port`, and `user` for client connection settings. The plan reports the client execution context and the configured server host and port for each phase.
 
 | Engine | `create.method` | Additional capture options | `restore.method` |
 | --- | --- | --- | --- |

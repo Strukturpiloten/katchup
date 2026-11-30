@@ -27,6 +27,8 @@ class EndpointPlan(TypedDict):
     database: str
     scope: str
     container: str | None
+    host: str | None
+    port: int | None
 
 
 class DatabasePlan(TypedDict):
@@ -67,7 +69,13 @@ def _capture(capture: Capture) -> CapturePlan:
 
 
 def _target(endpoint: DatabaseEndpoint) -> EndpointPlan:
-    return {"database": endpoint.database, "scope": endpoint.scope, "container": endpoint.container}
+    return {
+        "database": endpoint.database,
+        "scope": endpoint.scope,
+        "container": endpoint.container,
+        "host": endpoint.host,
+        "port": endpoint.port,
+    }
 
 
 def plan_source(config: Config, selector: str) -> Plan:
