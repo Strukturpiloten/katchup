@@ -51,6 +51,7 @@ def test_plan_json_honors_global_config_environment(monkeypatch):
         "restore_path": "/srv/example-site",
     }]
     assert report["databases"][0]["create_target"]["scope"] == "container"
+    assert report["databases"][0]["restore_target"]["host"] == "/run/example-restore/postgresql"
     assert report["volumes"][0]["capture"] == {
         "backend": "btrfs", "subvolume": "/srv/example-volumes",
     }
@@ -117,11 +118,8 @@ def test_plan_distinguishes_database_servers_in_text_and_json(example_copy):
             "          host: one.example.invalid\n"
             "          port: 5432\n"
         ))
-        .replace("database: example_records_recovered\n", (
-            "database: example_records\n"
-            "          host: two.example.invalid\n"
-            "          port: 6543\n"
-        )),
+        .replace("database: example_records_recovered\n", "database: example_records\n")
+        .replace("host: /run/example-restore/postgresql\n", "host: two.example.invalid\n          port: 6543\n"),
         encoding="utf-8",
     )
     command = ["--config", str(config), "plan", "demo/site"]

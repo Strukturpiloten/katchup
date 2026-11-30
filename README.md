@@ -97,6 +97,12 @@ dependency synchronization runs in the job. See `examples/config.yaml` and
 See [Source capture](docs/capture.md) for the spool, collection handoff, and
 manifest format.
 
+## Restore from the collector
+
+Select a retained run and preview its destination changes before applying
+them. See [Restore a retained run](docs/restore.md) for file, volume, and
+database examples and recovery behavior.
+
 ## Development
 
 ```sh

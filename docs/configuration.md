@@ -53,7 +53,7 @@ Each entry under `databases` declares its engine and a `create` mapping with the
 | `mariadb` | `mariadb-dump` | Boolean `routines` and `events`, default false | `mariadb` |
 | `postgresql` | `pg_dump` | Boolean `globals`, default false | `pg_restore` |
 
-The method names shown are the defaults for their engines. The `restore` mapping accepts independent endpoint settings. The database name defaults to the capture database name. Supply destination connection settings explicitly when needed. `restore.mode` defaults to `require-empty` and also accepts `replace`.
+The method names shown are the defaults for their engines. The `restore` mapping accepts independent endpoint settings. The database name defaults to the capture database name. Set the destination `restore.host` and `restore.user` before running a restore. `restore.mode` defaults to `require-empty` and also accepts `replace`. See [Restore a retained run](restore.md) for the destination and privilege requirements.
 
 ### Credential files
 
