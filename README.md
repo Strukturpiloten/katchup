@@ -18,29 +18,76 @@ to check availability on your host. The first setup needs network access to
 download Python and dependencies that are missing locally.
 
 From a checkout in a permanent location, prepare the environment and install
-a launcher for the current user.
+a launcher for the current user. Run this as the account that will use Katchup.
 
 ```sh
-uv sync --locked --no-dev --no-editable
-.venv/bin/katchup self install
-.venv/bin/katchup --help
+uv run --locked katchup self install
 ```
 
-The launcher at `~/.local/bin/katchup` points to the prepared environment.
-Keep that environment and its Python interpreter at their original paths.
-Use `self install --bin-dir PATH` to choose another directory. Add that
-directory to your interactive `PATH` to use the short command name.
+Setup detects the current shell. Append `bash`, `zsh` or `fish` to select a
+specific shell. Review and approve the proposed launcher and PATH changes.
+Completion is a separate choice. Use `--bin-dir PATH` to choose another bin
+directory, or `--yes` to approve the launcher and PATH without the completion
+prompt.
+
+The startup configuration puts the selected bin directory first on PATH.
+Open a new terminal for the selected shell and verify the command from any
+directory.
 
 ```sh
-katchup --install-completion
-# To see the completion script for your current shell
-katchup --show-completion
+command -v katchup
+katchup --help
 ```
+
+The launcher defaults to `~/.local/bin/katchup` and points to the console
+script in the prepared project environment, normally `.venv/bin/katchup`.
+Keep the checkout, the project environment, and its Python interpreter at
+their original paths, including the uv-managed interpreter if used. The
+launcher runs directly from that environment, so daily use and scheduled
+invocations need no uv prefix, shell activation, or dependency downloads.
+Run `uv sync --locked` from the checkout when updating or repairing the
+environment.
+
+| Shell | PATH configuration | Completion script |
+| --- | --- | --- |
+| Bash | `~/.bashrc` | `$XDG_CONFIG_HOME/katchup/completion.bash`, sourced from `~/.bashrc` |
+| Zsh | `$ZDOTDIR/.zshrc` | `$XDG_CONFIG_HOME/katchup/completion.zsh`, sourced from `.zshrc` |
+| Fish | `$XDG_CONFIG_HOME/fish/conf.d/katchup-path.fish` | `$XDG_CONFIG_HOME/fish/completions/katchup.fish`, loaded by Fish |
+
+`XDG_CONFIG_HOME` defaults to `~/.config` and `ZDOTDIR` defaults to the home
+directory. Set either to an absolute path. For a Bash login shell, your login
+profile must source `~/.bashrc` for these settings to take effect.
 
 Use `-h` or `--help` on any command. Put `--no-color` and `--config PATH`
 before the subcommand. The config path can also come from `KATCHUP_CONFIG`
 and defaults to `$XDG_CONFIG_HOME/katchup/config.yaml` or
 `~/.config/katchup/config.yaml`.
+
+### Shell completion
+
+After standalone setup, install or refresh completion for the selected shell.
+
+```sh
+katchup completion install
+katchup completion show bash
+katchup completion uninstall
+```
+
+`install` and `uninstall` detect the shell when omitted and accept an explicit
+`bash`, `zsh` or `fish` argument. They show the proposed changes and ask for
+approval. `show` requires a shell and prints its script for manual use.
+Open a new terminal after applying changes. Type `katchup ` and press Tab for
+commands, or try `katchup plan ` for configured source selectors.
+
+The old `--install-completion` and `--show-completion` flags still work for the
+detected shell. The completion manager recognizes unedited Typer scripts at
+`~/.bash_completions/katchup.sh`, `~/.zfunc/_katchup`, and the default Fish
+completion path. It migrates them on installation or removes them on
+uninstallation. It keeps shared Zsh initialization and styling. Automatic
+Bash migration requires the standard Typer source line in `~/.bashrc`.
+With a custom Fish config directory, inspect any old script in
+`~/.config/fish/completions/` separately. Review edited scripts, custom source
+lines, or symlinked shell files before retrying a reported conflict.
 
 ## Collector prerequisites
 
