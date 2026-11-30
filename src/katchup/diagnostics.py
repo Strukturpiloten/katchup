@@ -28,7 +28,7 @@ _TOOLS = {
     Operation.CAPTURE_DOCKER: ("docker",),
     Operation.SERVE_COLLECTION: ("rsync",),
     Operation.RESTORE_MARIADB: ("mariadb",),
-    Operation.RESTORE_POSTGRESQL: ("pg_restore",),
+    Operation.RESTORE_POSTGRESQL: ("psql", "pg_restore"),
 }
 
 

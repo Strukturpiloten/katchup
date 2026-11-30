@@ -17,6 +17,7 @@ from katchup.install import install_launcher
 from katchup.plan_cli import plan
 from katchup.rendering import OutputFormat, Renderer
 from katchup.report_cli import backups, inventory, status
+from katchup.restore_cli import restore
 
 
 class AlphabeticalGroup(TyperGroup):
@@ -91,6 +92,7 @@ app.command()(status)
 app.command()(plan)
 app.command()(capture)
 app.command()(collect)
+app.command()(restore)
 app.add_typer(spool_app, name="capture-spool")
 app.add_typer(self_app, name="self")
 
