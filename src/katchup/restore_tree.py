@@ -157,8 +157,11 @@ class Destination:
             info = os.fstat(fd)
             if path in self.mounts and not stat.S_ISDIR(info.st_mode):
                 raise CaptureError(f"restore target has a file mount at {path}")
-            if (path not in self.selection.roots and path not in self.mounts and stat.S_ISDIR(info.st_mode)
-                    and info.st_dev != os.fstat(parent).st_dev):
+            # A selected root or an ancestor leading to one can be its own
+            # subvolume. Descendants inside a selected tree stay on that root's device.
+            if (path not in self.mounts and stat.S_ISDIR(info.st_mode)
+                    and info.st_dev != os.fstat(parent).st_dev
+                    and not any(root.is_relative_to(path) for root in self.selection.roots)):
                 raise CaptureError(f"restore target crosses a filesystem boundary at {path}")
             return info
         finally:
