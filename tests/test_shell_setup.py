@@ -53,6 +53,11 @@ def test_install_and_remove_in_real_shell(operator, shell, tmp_path, monkeypatch
     target_bin = operator / "custom bin's"
     launcher = target_bin / "katchup"
     completion = xdg / SCRIPTS[shell]
+    earlier_bin = operator / "earlier bin"
+    earlier_bin.mkdir()
+    shadow = earlier_bin / "katchup"
+    shadow.write_text("#!/bin/sh\nexit 42\n")
+    shadow.chmod(0o700)
 
     unavailable = _invoke("completion", "install", shell, "--yes", code=1)
     assert "uv run --locked katchup self install" in unavailable.stderr
@@ -79,10 +84,12 @@ def test_install_and_remove_in_real_shell(operator, shell, tmp_path, monkeypatch
         "fish": "complete -C 'katchup plan demo/s'",
     }[shell]
     verified = subprocess.run(
-        [executable, "-ic", "katchup --help && " + complete],
-        cwd=tmp_path, env={**os.environ, "PATH": "/usr/bin:/bin", "TERM": "xterm"},
+        [executable, "-ic", "command -v katchup && katchup --help && " + complete],
+        cwd=tmp_path,
+        env={**os.environ, "PATH": f"{earlier_bin}:{target_bin}:/usr/bin:/bin", "TERM": "xterm"},
         stdin=subprocess.DEVNULL, capture_output=True, text=True, check=True, timeout=15,
     )
+    assert str(launcher) in verified.stdout.splitlines()
     assert "Usage: katchup " in verified.stdout
     assert "demo/site" in verified.stdout
 
@@ -152,3 +159,26 @@ def test_preserve_edited_managed_files(operator):
     edited_rc = startup.read_bytes()
     _invoke("self", "install", "bash", "--yes", code=1)
     assert startup.read_bytes() == edited_rc
+
+
+@pytest.mark.parametrize("include_standard_hook", [False, True])
+def test_preserve_legacy_bash_completion_with_custom_hook(operator, include_standard_hook):
+    legacy = operator / ".bash_completions/katchup.sh"
+    legacy.parent.mkdir()
+    script = _invoke("completion", "show", "bash").stdout.rstrip("\n")
+    legacy.write_text(script)
+    startup = operator / ".bashrc"
+    hook = 'source "$HOME/.bash_completions/katchup.sh"\n'
+    if include_standard_hook:
+        hook += f"source '{legacy}'\n"
+    startup.write_text(hook)
+    _invoke("self", "install", "bash", "--yes")
+    original = startup.read_bytes()
+
+    for action in ("install", "uninstall"):
+        result = _invoke("completion", action, "bash", "--yes", code=1)
+        assert "unambiguous Typer startup hook" in result.stderr
+        assert str(legacy) in result.stderr
+        assert legacy.read_text() == script
+        assert startup.read_bytes() == original
+        assert not (Path(os.environ["XDG_CONFIG_HOME"]) / SCRIPTS["bash"]).exists()

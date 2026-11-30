@@ -68,10 +68,17 @@ def _completion_edits(shell: Shell, *, install: bool) -> list[Edit]:
     if legacy_edit is not None and shell == Shell.BASH:
         legacy_path = str(legacy_edit.path).encode()
         source_line = b"source '" + legacy_path + b"'"
-        lines = [line for line in rc_data.splitlines(keepends=True) if line.rstrip(b"\r\n") != source_line]
-        if any(legacy_path in line for line in lines):
-            raise OSError(f"{rc_path} has a custom reference to {legacy_edit.path}. Review it before continuing.")
-        rc_data = b"".join(lines)
+        lines = rc_data.splitlines(keepends=True)
+        remaining = [line for line in lines if line.rstrip(b"\r\n") != source_line]
+        filename = legacy_edit.path.name.encode()
+        # A generated script alone does not establish how it is sourced.
+        has_other_reference = any(filename in line for line in remaining if not line.lstrip().startswith(b"#"))
+        if remaining == lines or has_other_reference:
+            raise OSError(
+                f"Could not identify an unambiguous Typer startup hook in {rc_path} for {legacy_edit.path}. "
+                "Review the legacy script and any custom source lines before continuing."
+            )
+        rc_data = b"".join(remaining)
     quoted = shlex.quote(str(script_path))
     body = ""
     if shell == Shell.ZSH:

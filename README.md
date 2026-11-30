@@ -30,6 +30,7 @@ Completion is a separate choice. Use `--bin-dir PATH` to choose another bin
 directory, or `--yes` to approve the launcher and PATH without the completion
 prompt.
 
+The startup configuration puts the selected bin directory first on PATH.
 Open a new terminal for the selected shell and verify the command from any
 directory.
 
@@ -82,10 +83,11 @@ The old `--install-completion` and `--show-completion` flags still work for the
 detected shell. The completion manager recognizes unedited Typer scripts at
 `~/.bash_completions/katchup.sh`, `~/.zfunc/_katchup`, and the default Fish
 completion path. It migrates them on installation or removes them on
-uninstallation. It keeps shared Zsh initialization and styling. With a custom
-Fish config directory, inspect any old script in `~/.config/fish/completions/`
-separately. Review edited scripts, custom source lines, or symlinked shell files
-before retrying a reported conflict.
+uninstallation. It keeps shared Zsh initialization and styling. Automatic
+Bash migration requires the standard Typer source line in `~/.bashrc`.
+With a custom Fish config directory, inspect any old script in
+`~/.config/fish/completions/` separately. Review edited scripts, custom source
+lines, or symlinked shell files before retrying a reported conflict.
 
 ## Collector prerequisites
 

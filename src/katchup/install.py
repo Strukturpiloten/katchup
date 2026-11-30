@@ -38,12 +38,12 @@ def _path_edit(shell: Shell, bin_dir: Path) -> Edit:
     before = read_contents(path)
     if shell == Shell.FISH:
         quoted = "'" + str(bin_dir).replace("\\", "\\\\").replace("'", "\\'") + "'"
-        body = f"if not contains -- {quoted} $PATH\n    set -gx PATH {quoted} $PATH\nend\n"
+        body = f"if not contains -- {quoted} $PATH[1]\n    set -gx PATH {quoted} $PATH\nend\n"
     else:
         quoted = shlex.quote(str(bin_dir))
         body = (
-            f'case ":${{PATH-}}:" in\n'
-            f"    *:{quoted}:*) ;;\n"
+            f'case "${{PATH-}}:" in\n'
+            f"    {quoted}:*) ;;\n"
             f'    *) export PATH={quoted}${{PATH:+":$PATH"}} ;;\n'
             f"esac\n"
         )
