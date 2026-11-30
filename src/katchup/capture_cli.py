@@ -44,17 +44,24 @@ def capture(
     finally:
         signal(SIGTERM, previous)
     manifest = result.run.manifest
+    warnings = [
+        f"volumes/{component['name']}: {warning}"
+        for component in manifest["components"]
+        if component["kind"] == "volumes" and (warning := component["details"].get("warning"))
+    ]
     ctx.obj.renderer.report(
         output,
         {
             "selector": selector, "run_id": manifest["run_id"],
             "manifest_sha256": result.run.manifest_sha256,
             "pending_ready": result.pending_ready, "recovered_partial": result.recovered_partial,
+            **({"warnings": warnings} if warnings else {}),
         },
         Text(
             f"Ready {selector} run {manifest['run_id']}\n"
             f"{result.pending_ready} unacknowledged ready runs\n"
             f"{result.recovered_partial} partial runs cleaned up"
+            + "".join(f"\nWarning: {warning}" for warning in warnings)
         ),
     )
 

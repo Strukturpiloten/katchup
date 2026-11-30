@@ -164,10 +164,20 @@ def _copy_data(src: int, dst: int) -> None:
             shutil.copyfileobj(reader, writer, length=1024 * 1024)
 
 
+def can_preserve_owner(uid: int, gid: int) -> bool:
+    return os.geteuid() == 0 or (
+        uid == os.geteuid() and gid in {os.getegid(), *os.getgroups()}
+    )
+
+
 class TreeCopy:
-    def __init__(self, selection: PathSelection, mounts: dict[PurePosixPath, Mount]):
+    def __init__(
+        self, selection: PathSelection, mounts: dict[PurePosixPath, Mount],
+        *, check_owners: bool = False,
+    ):
         self.selection = selection
         self.mounts = mounts
+        self.check_owners = check_owners
         self.hardlinks: dict[tuple[int, int, int], Path] = {}
 
     def visit(
@@ -193,6 +203,8 @@ class TreeCopy:
                 or (boundary.from_snapshot and stat.S_ISDIR(info.st_mode) and info.st_ino == 2)
             ):
                 raise CaptureError(f"{path} crosses a Btrfs subvolume boundary without a capture method")
+            if self.check_owners and not can_preserve_owner(info.st_uid, info.st_gid):
+                raise CaptureError(f"capture account cannot preserve UID/GID {info.st_uid}:{info.st_gid} at {path}")
             if stat.S_ISLNK(info.st_mode):
                 if target is not None:
                     self._symlink(parent, name, handle, info, target)

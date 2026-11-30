@@ -20,6 +20,7 @@ from katchup.capture_fs import (
     open_directory,
     read_mounts,
 )
+from katchup.capture_volume import capture_volume
 from katchup.config import Capture, Config, Database, Volume
 from katchup.manifest import (
     Component,
@@ -166,7 +167,7 @@ def capture_source(
     selector: str,
     *,
     database_capture: DatabaseCapture | None = None,
-    volume_capture: VolumeCapture | None = None,
+    volume_capture: VolumeCapture | None = capture_volume,
     max_pending: int = DEFAULT_MAX_PENDING,
 ) -> CaptureResult:
     """Capture the configured source. Contributors run before ready publication."""
