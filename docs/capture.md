@@ -158,6 +158,9 @@ engine and runtime identity, and capture timestamps as applicable. Use
 `katchup.capture.utc_now()` for UTC intervals. The workflow rejects undeclared
 output and inventories and syncs all returned payloads before publication.
 Complete subprocesses and remove temporary files or mounts before returning.
+Pass `work.lock_fd` to subprocesses that operate on capture data using
+`pass_fds=(work.lock_fd,)` so a retry cannot clean up their work while they
+are still running after an interruption.
 Raise `CaptureError` with a sanitized diagnostic on component failure.
 Keep credential paths and contents out of diagnostics and manifest fields.
 
