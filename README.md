@@ -1,0 +1,97 @@
+# katchup
+
+Katchup's v1 workflow captures application files, databases, and volumes on a
+source host. A collector pulls completed runs over SSH and keeps restore points
+on Btrfs. This foundation provides the installer, CLI, and prerequisite checks.
+Planning, capture, collection, and restore are tracked in the
+[v1 workflow issue](https://github.com/Strukturpiloten/katchup/issues/1).
+
+## Install on the collector or source host
+
+Use Linux, Python 3.13, and uv 0.12.23 or newer. From a checkout in a permanent
+location, prepare the environment and install a launcher for the current user.
+
+```sh
+uv sync --locked --python 3.13 --no-dev --no-editable
+.venv/bin/katchup self install
+.venv/bin/katchup --help
+```
+
+The launcher at `~/.local/bin/katchup` points to the prepared environment.
+Keep that environment and its Python interpreter at their original paths.
+Use `self install --bin-dir PATH` to choose another directory. Add that
+directory to your interactive `PATH` to use the short command name.
+
+```sh
+katchup --install-completion
+# To see the Bash script before adding it to your shell configuration
+katchup --show-completion bash
+```
+
+Use `-h` or `--help` on any command. Put `--no-color` and `--config PATH`
+before the subcommand. The config path can also come from `KATCHUP_CONFIG`
+and defaults to `$XDG_CONFIG_HOME/katchup/config.yaml` or
+`~/.config/katchup/config.yaml`.
+
+## Collector prerequisites
+
+Plan for a writable Btrfs filesystem and permissions to create snapshots.
+Install the `btrfs`, `rsync`, and OpenSSH client tools. Configure the
+collector account with the source host's SSH alias, a verified host key, and
+key-based access. Run the tool check under the collector account.
+
+```sh
+katchup doctor collect --output json
+```
+
+## Source host prerequisites
+
+Use a writable private spool outside selected content. Install `btrfs` for
+Btrfs capture and grant the capture account the required snapshot permissions.
+Directory staging has no separate executable prerequisite. Install `rsync`
+and provide an SSH service for the collector connection. Install database
+client programs or container runtimes according to the configured components.
+Check database clients in the environment where the command will run. That
+may be inside the selected container.
+
+```sh
+katchup doctor capture-stage
+katchup doctor capture-btrfs
+katchup doctor capture-mariadb
+katchup doctor capture-postgresql
+katchup doctor serve-collection
+```
+
+`doctor --help` lists the available checks. Each checks the invoking process's
+`PATH`. A missing tool produces exit status 1. Use `--output json` after the
+operation for a single JSON report on stdout, including when tools are missing.
+
+## Scheduler invocation
+
+Provision dependencies before enabling the job. Run the prepared console script
+by absolute path under the capture account. Set the job's `PATH` to include
+any operation-specific external tools. Here is a runnable foundation-era
+invocation with synthetic paths.
+
+```sh
+/home/example/.local/bin/katchup --config /home/example/.config/katchup/config.yaml doctor capture-stage
+```
+
+When capture is available, the corresponding job command will be:
+
+```sh
+/home/example/.local/bin/katchup --config /home/example/.config/katchup/config.yaml capture demo/site
+```
+
+Both invocations use the prepared environment directly. No shell activation or
+dependency synchronization runs in the job. See `examples/config.yaml` and
+`examples/hosts/demo.yaml` for an illustrative global and host configuration.
+
+## Development
+
+```sh
+uv sync --locked --python 3.13
+.venv/bin/pytest
+```
+
+Katchup is licensed under the GNU AGPL v3. See [LICENSE](LICENSE).
