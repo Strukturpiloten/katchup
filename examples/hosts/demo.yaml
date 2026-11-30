@@ -1,0 +1,12 @@
+version: 1
+ssh_alias: demo.example.invalid
+spool: /var/lib/example-katchup/spool
+sources:
+  site:
+    files:
+      project:
+        path: /srv/example-site
+        include: [settings, content/uploads]
+        exclude: [content/uploads/previews]
+        restore:
+          mode: overwrite
