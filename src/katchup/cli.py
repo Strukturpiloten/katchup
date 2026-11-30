@@ -20,6 +20,7 @@ from katchup.plan_cli import plan
 from katchup.rendering import OutputFormat, Renderer
 from katchup.report_cli import backups, inventory, status
 from katchup.restore_cli import restore
+from katchup.schedule_cli import schedule_app
 from katchup.self_cli import self_app
 
 
@@ -104,3 +105,4 @@ app.command()(restore)
 app.add_typer(spool_app, name="capture-spool")
 app.add_typer(self_app, name="self", cls=AlphabeticalGroup)
 app.add_typer(completion_app, name="completion", cls=AlphabeticalGroup)
+app.add_typer(schedule_app, name="schedule")

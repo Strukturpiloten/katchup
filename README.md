@@ -135,16 +135,21 @@ operation for a single JSON report on stdout, including when tools are missing.
 
 ## Scheduler invocation
 
-For managed backups, schedule the absolute launcher on the backup host under
-the collector account. Provision key-based SSH access and give the job a
-`PATH` containing OpenSSH, rsync and Btrfs tools.
+On the backup host, use the backup account's installed launcher to preview
+and activate a systemd user timer for all configured sources.
 
 ```sh
-/home/example/.local/bin/katchup --config /home/example/.config/katchup/config.yaml backup
+katchup schedule install --on-calendar '*-*-* 02:00:00 Europe/Berlin' --dry-run
+katchup schedule install --on-calendar '*-*-* 02:00:00 Europe/Berlin' --enable
 ```
 
-For standalone capture, schedule the command on the source host under the
-source capture account. Set the job's `PATH` to include the capture tools.
+The service reads the current YAML on every invocation. See
+[Scheduled backups](docs/schedule.md) for user-manager setup, verification
+and SSH and storage permissions.
+
+Source hosts serve foreground SSH requests for managed backups. For
+standalone capture, run the command on the source host under the source
+capture account with the capture tools on its `PATH`.
 
 ```sh
 /home/example/.local/bin/katchup --config /home/example/.config/katchup/config.yaml capture demo/site

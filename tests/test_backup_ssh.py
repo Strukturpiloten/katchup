@@ -7,7 +7,9 @@ import signal
 import subprocess
 import sys
 import tempfile
+from datetime import datetime, timedelta
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 import pytest
 
@@ -273,3 +275,87 @@ def test_confirmed_capture_error_still_runs_other_sources(managed):
         (FIRST, "failed"), (SECOND, "completed"), (THIRD, "completed"),
     ]
     assert not report["remaining"]
+
+
+@pytest.mark.skipif(
+    os.getenv("KATCHUP_TEST_SYSTEMD") != "1",
+    reason="requires opt-in and a disposable systemd user manager",
+)
+def test_scheduled_backup_reads_yaml_on_every_run(managed):
+    env = managed.env.copy()
+    env.pop("XDG_CONFIG_HOME", None)
+    units = Path.home() / ".config/systemd/user"
+    service = units / "katchup-backup.service"
+    timer = units / "katchup-backup.timer"
+    overrides = units / f"{service.name}.d"
+    override = overrides / "tools.conf"
+    assert not any(path.exists() or path.is_symlink() for path in (service, timer, overrides))
+
+    def run(*command):
+        result = subprocess.run(command, env=env, capture_output=True, text=True, timeout=30)
+        assert result.returncode == 0, f"{command}\n{result.stderr}{result.stdout}"
+        return result.stdout.strip()
+
+    def systemctl(*args):
+        return run("systemctl", "--user", *args)
+
+    def assert_completed(selectors):
+        systemctl("start", service.name)
+        assert systemctl("show", "-p", "Result", "--value", service.name) == "success"
+        for selector in selectors:
+            published = managed.storage / "history" / selector / "published"
+            snapshots = list(published.iterdir())
+            assert snapshots
+            for entry in snapshots:
+                managed.assert_snapshot(selector, entry.name)
+            assert managed.remote("capture-spool", "list", selector)["runs"] == []
+
+    config = managed.path / r'collector %n ${HOME} "quoted" \ config.yaml'
+    managed.config.rename(config)
+    launcher = managed.path / r'backup [env=prod] %n ${HOME} "quoted" \ launcher' / "katchup"
+    launcher.parent.mkdir()
+    launcher.symlink_to(CLI)
+    zone = "Europe/Berlin"
+    future = datetime.now(ZoneInfo(zone)) + timedelta(days=2)
+    command = (launcher, "--config", config, "schedule", "install", "--on-calendar",
+               f"{future:%Y-%m-%d %H:%M:%S} {zone}", "--enable")
+    try:
+        assert "Next elapse:" in run(*command, "--dry-run")
+        assert not service.exists() and not timer.exists()
+        overrides.mkdir(parents=True)
+        # Match the configured SSH alias to the loopback fixture and make
+        # Btrfs tools available independently of the caller's shell PATH.
+        tools = f'{managed.path / "local-bin"}:/usr/local/bin:/usr/bin:/usr/sbin:/bin:/sbin'
+        override.write_text(f"[Service]\nEnvironment=PATH={tools}\n")
+        run(*command)
+        run("systemd-analyze", "--user", "verify", service, timer)
+        assert systemctl("is-enabled", timer.name) == "enabled"
+        assert systemctl("is-active", timer.name) == "active"
+        assert systemctl("show", "-p", "NextElapseUSecRealtime", "--value", timer.name)
+        before = [(path.read_bytes(), path.stat().st_ino) for path in (service, timer)]
+        run(*command)
+        assert [(path.read_bytes(), path.stat().st_ino) for path in (service, timer)] == before
+
+        assert_completed((FIRST, SECOND, THIRD))
+        extra = "aa/new-site"
+        path = managed.path / "aa.yaml"
+        host = json.loads(path.read_text())
+        host["sources"]["new-site"] = host["sources"]["omega"]
+        path.write_text(json.dumps(host))
+        assert_completed((FIRST, SECOND, THIRD, extra))
+        assert [(path.read_bytes(), path.stat().st_ino) for path in (service, timer)] == before
+
+        systemctl("disable", "--now", timer.name)
+        assert systemctl("show", "-p", "ActiveState", "--value", timer.name) == "inactive"
+        assert systemctl("show", "-p", "UnitFileState", "--value", timer.name) == "disabled"
+    finally:
+        if timer.exists():
+            systemctl("disable", "--now", timer.name)
+        if service.exists():
+            systemctl("stop", service.name)
+        override.unlink(missing_ok=True)
+        if overrides.exists():
+            overrides.rmdir()
+        service.unlink(missing_ok=True)
+        timer.unlink(missing_ok=True)
+        systemctl("daemon-reload")
