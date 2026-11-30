@@ -1,0 +1,101 @@
+"""Console entry points for scheduled capture and the collection handoff."""
+
+from dataclasses import asdict
+from signal import SIGTERM, getsignal, signal
+from typing import Annotated
+
+import typer
+from rich.text import Text
+
+from katchup.capture import DEFAULT_MAX_PENDING, capture_source
+from katchup.capture_fs import CaptureError
+from katchup.config import ConfigError, load_config
+from katchup.rendering import OutputFormat
+from katchup.spool import SourceSpool
+
+Selector = Annotated[str, typer.Argument(help="Source selector (HOST/SOURCE).")]
+Output = Annotated[OutputFormat, typer.Option(help="Report format.")]
+spool_app = typer.Typer(help="List and acknowledge ready source runs.", no_args_is_help=True)
+
+
+def _interrupt(_sig, _frame):
+    raise KeyboardInterrupt
+
+
+def capture(
+    ctx: typer.Context,
+    selector: Selector,
+    output: Output = OutputFormat.TEXT,
+    max_pending: Annotated[
+        int, typer.Option(min=1, help="Maximum unacknowledged ready runs per source.")
+    ] = DEFAULT_MAX_PENDING,
+) -> None:
+    """Capture one source without connecting to the collector."""
+    previous = getsignal(SIGTERM)
+    signal(SIGTERM, _interrupt)
+    try:
+        result = capture_source(load_config(ctx.obj.config_path), selector, max_pending=max_pending)
+    except (ConfigError, CaptureError, OSError) as error:
+        ctx.obj.renderer.error(str(error))
+        raise typer.Exit(1) from None
+    except KeyboardInterrupt:
+        ctx.obj.renderer.error("Capture interrupted. A run is collectable once listed as ready.")
+        raise typer.Exit(130) from None
+    finally:
+        signal(SIGTERM, previous)
+    manifest = result.run.manifest
+    ctx.obj.renderer.report(
+        output,
+        {
+            "selector": selector, "run_id": manifest["run_id"],
+            "manifest_sha256": result.run.manifest_sha256,
+            "pending_ready": result.pending_ready, "recovered_partial": result.recovered_partial,
+        },
+        Text(
+            f"Ready {selector} run {manifest['run_id']}\n"
+            f"{result.pending_ready} unacknowledged ready runs\n"
+            f"{result.recovered_partial} partial runs cleaned up"
+        ),
+    )
+
+
+@spool_app.command("list")
+def list_ready(ctx: typer.Context, selector: Selector, output: Output = OutputFormat.TEXT) -> None:
+    """List ready runs and the number of partial runs currently in the spool."""
+    try:
+        spool = SourceSpool(load_config(ctx.obj.config_path), selector)
+        runs = spool.list_ready()
+        partial = spool.count_partial()
+    except (ConfigError, CaptureError, OSError, ValueError) as error:
+        ctx.obj.renderer.error(str(error))
+        raise typer.Exit(1) from None
+    ctx.obj.renderer.report(
+        output,
+        {
+            "selector": selector, "pending_ready": len(runs), "partial": partial,
+            "runs": [{**asdict(run), "path": str(run.path)} for run in runs],
+        },
+        Text("\n".join([
+            f"{selector} has {len(runs)} unacknowledged ready runs and {partial} partial runs",
+            *(f"{run.manifest['finished_at']}  {run.manifest['run_id']}" for run in runs),
+        ])),
+    )
+
+
+@spool_app.command("ack")
+def acknowledge(
+    ctx: typer.Context, selector: Selector, run_id: str, manifest_sha256: str,
+    output: Output = OutputFormat.TEXT,
+) -> None:
+    """Release a run after durable collector publication."""
+    try:
+        spool = SourceSpool(load_config(ctx.obj.config_path), selector)
+        spool.acknowledge(run_id, manifest_sha256)
+    except (ConfigError, CaptureError, OSError, ValueError) as error:
+        ctx.obj.renderer.error(str(error))
+        raise typer.Exit(1) from None
+    ctx.obj.renderer.report(
+        output,
+        {"selector": selector, "run_id": run_id, "acknowledged": True},
+        Text(f"Acknowledged {selector} run {run_id}"),
+    )
