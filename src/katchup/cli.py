@@ -11,6 +11,7 @@ from rich.text import Text
 from typer.core import TyperGroup
 
 from katchup.capture_cli import capture, spool_app
+from katchup.collect_cli import collect
 from katchup.diagnostics import Operation, check_tools
 from katchup.install import install_launcher
 from katchup.plan_cli import plan
@@ -93,6 +94,7 @@ def doctor(
 
 app.command()(plan)
 app.command()(capture)
+app.command()(collect)
 app.add_typer(spool_app, name="capture-spool")
 app.add_typer(self_app, name="self")
 
