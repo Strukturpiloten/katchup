@@ -409,7 +409,8 @@ def capture_volume(work: ComponentWork, volume: Volume) -> ComponentResult:
         result = ComponentResult("podman-volume-tar-v1", (Payload(path.name, "file"),))
     elif volume.engine == "docker":
         assert identity is not None
-        with TemporaryFile(dir=work.directory) as archive:
+        # tar reads the descriptor directly, so validation must rewind it without buffering.
+        with TemporaryFile(dir=work.directory, buffering=0) as archive:
             _run(
                 (*_docker(volume, engine, 'exec tar "$@"', identity),
                  "--create", "--file=-", "--one-file-system", "--warning=xdev",
