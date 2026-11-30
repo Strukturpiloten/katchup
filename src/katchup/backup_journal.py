@@ -57,6 +57,16 @@ class BackupJournal:
     def __init__(self, directory: Path):
         self.path = directory / "sequence.json"
 
+    def sync(self) -> None:
+        # A previous invocation can leave a newly renamed journal or newly
+        # created directory visible even when the directory sync failed.
+        state = self.path.parent
+        for directory in (state, state.parent, state.parent.parent):
+            try:
+                fsync_directory(directory)
+            except OSError as error:
+                raise CaptureError(f"could not sync backup journal directory {directory}: {error}") from error
+
     def load(self) -> BackupSequence | None:
         try:
             raw = read_regular(self.path)

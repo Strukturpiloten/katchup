@@ -32,9 +32,10 @@ If the ready spool is full, the backup host collects and acknowledges its
 ready runs before retrying the capture request.
 
 Once capture reports a run ID and manifest digest, the backup host journals
-both. An interrupted transfer resumes in the existing staging subvolume
-with the same run ID. If the acknowledgement response is lost, the backup
-host uses the existing snapshot to retry it. See [Retries and retention](#retries-and-retention)
+both and collects that specific run. Use `collect` to pull other queued runs.
+An interrupted transfer resumes in the existing staging subvolume with the
+same run ID. If the acknowledgement response is lost, the backup host uses the
+existing snapshot to retry it. See [Retries and retention](#retries-and-retention)
 for how publication, acknowledgement and retention work.
 
 The report labels each attempted source `completed`, `failed` or `pending`.

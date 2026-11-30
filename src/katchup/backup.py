@@ -108,6 +108,7 @@ def run_backups(config: Config, selector: str | None, bandwidth_limit: int | Non
     storage = BtrfsStorage(config.storage.path)
     with storage.backup_lock() as (directory, lock_fd):
         journal = BackupJournal(directory)
+        journal.sync()
         sequence = journal.load()
         if sequence is None:
             sequence = BackupSequence(configured if selector is None else (selector,), selector is not None)
