@@ -83,24 +83,24 @@ def mount_id(fd: int) -> int:
         return next(int(line.split()[1]) for line in stream if line.startswith("mnt_id:"))
 
 
-def check_spool_overlap(
-    selection: PathSelection, spool: PurePosixPath, mounts: dict[PurePosixPath, Mount]
+def check_private_overlap(
+    selection: PathSelection, private: PurePosixPath, mounts: dict[PurePosixPath, Mount], label: str
 ) -> None:
-    # Express the spool at each visible alias within the same mounted filesystem.
-    spool_mount = mounted_at(spool, mounts)
-    mount = mounts[spool_mount]
-    internal = mount.root / spool.relative_to(spool_mount)
+    # Express the private directory at each visible alias in the mounted filesystem.
+    private_mount = mounted_at(private, mounts)
+    mount = mounts[private_mount]
+    internal = mount.root / private.relative_to(private_mount)
     for point, alias in mounts.items():
         if alias.device != mount.device:
             continue
         if internal.is_relative_to(alias.root):
             path = point / internal.relative_to(alias.root)
             if selection.contains(path) or any(root.is_relative_to(path) for root in selection.roots):
-                raise CaptureError(f"selected paths overlap the private spool at {path}")
+                raise CaptureError(f"selected paths overlap the private {label} at {path}")
         elif alias.root.is_relative_to(internal) and (
             selection.contains(point) or any(root.is_relative_to(point) for root in selection.roots)
         ):
-            raise CaptureError(f"selected paths overlap a mount of the private spool at {point}")
+            raise CaptureError(f"selected paths overlap a mount of the private {label} at {point}")
 
 
 def _metadata(src: int, dst: int, info: os.stat_result) -> None:
@@ -108,10 +108,21 @@ def _metadata(src: int, dst: int, info: os.stat_result) -> None:
     if (created.st_uid, created.st_gid) != (info.st_uid, info.st_gid):
         os.fchown(dst, info.st_uid, info.st_gid)
     os.fchmod(dst, stat.S_IMODE(info.st_mode))
-    for name in os.listxattr(src):
-        os.setxattr(dst, name, os.getxattr(src, name))
+    _copy_xattrs(src, dst)
     os.utime(dst, ns=(info.st_atime_ns, info.st_mtime_ns))
     os.fsync(dst)
+
+
+def _copy_xattrs(src: int | Path, dst: int | Path) -> None:
+    options = {} if isinstance(src, int) else {"follow_symlinks": False}
+    names = set(os.listxattr(src, **options))
+    existing = set(os.listxattr(dst, **options))
+    for name in existing - names:
+        os.removexattr(dst, name, **options)
+    for name in sorted(names):
+        value = os.getxattr(src, name, **options)
+        if name not in existing or os.getxattr(dst, name, **options) != value:
+            os.setxattr(dst, name, value, **options)
 
 
 def _copy_data(src: int, dst: int) -> None:
@@ -153,6 +164,10 @@ class TreeCopy:
                 or (boundary.from_snapshot and stat.S_ISDIR(info.st_mode) and info.st_ino == 2)
             ):
                 raise CaptureError(f"{path} crosses a Btrfs subvolume boundary without a capture method")
+            if stat.S_ISLNK(info.st_mode):
+                if target is not None:
+                    self._symlink(parent, name, handle, info, target)
+                return
             self._visit_entry(path, handle, info, target, boundary)
         finally:
             os.close(handle)
@@ -165,13 +180,6 @@ class TreeCopy:
         target: Path | None,
         boundary: CopyBoundary,
     ) -> None:
-        if stat.S_ISLNK(info.st_mode):
-            if target is not None:
-                target.symlink_to(os.readlink("", dir_fd=handle))
-                if (info.st_uid, info.st_gid) != (os.geteuid(), os.getegid()):
-                    os.chown(target, info.st_uid, info.st_gid, follow_symlinks=False)
-                os.utime(target, ns=(info.st_atime_ns, info.st_mtime_ns), follow_symlinks=False)
-            return
         if not (stat.S_ISDIR(info.st_mode) or stat.S_ISREG(info.st_mode)):
             raise CaptureError(f"{path} has an unsupported file type")
         fd = os.open(f"/proc/self/fd/{handle}", os.O_RDONLY)
@@ -195,6 +203,19 @@ class TreeCopy:
                 self._file(fd, info, target)
         finally:
             os.close(fd)
+
+    def _symlink(
+        self, parent: int, name: str, handle: int, info: os.stat_result, target: Path
+    ) -> None:
+        target.symlink_to(os.readlink("", dir_fd=handle))
+        created = target.lstat()
+        if (info.st_uid, info.st_gid) != (created.st_uid, created.st_gid):
+            os.chown(target, info.st_uid, info.st_gid, follow_symlinks=False)
+        _copy_xattrs(Path(f"/proc/self/fd/{parent}") / name, target)
+        current = os.stat(name, dir_fd=parent, follow_symlinks=False)
+        if (inode(info), info.st_ctime_ns) != (inode(current), current.st_ctime_ns):
+            raise CaptureError(f"source symlink changed during capture at {target}")
+        os.utime(target, ns=(info.st_atime_ns, info.st_mtime_ns), follow_symlinks=False)
 
     def _file(self, fd: int, info: os.stat_result, target: Path) -> None:
         key = (*inode(info), info.st_ctime_ns)

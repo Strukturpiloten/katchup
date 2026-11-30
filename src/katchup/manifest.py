@@ -46,6 +46,7 @@ class Manifest(TypedDict):
 class Payload:
     path: str
     type: Literal["file", "tree"]
+    synthetic_dirs: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -99,19 +100,25 @@ def _file_hash(path: Path, *, sync: bool) -> tuple[int, str]:
             return info.st_size, checksum
 
 
-def _tree(path: Path, *, sync: bool) -> list[dict]:
+def _tree(path: Path, *, sync: bool, synthetic_dirs: set[str]) -> list[dict]:
     entries = []
     links = {}
 
     def visit(item: Path) -> None:
         info = item.lstat()
-        entry = {
-            "path": item.relative_to(path).as_posix(),
-            "mode": stat.S_IMODE(info.st_mode),
-            "uid": info.st_uid,
-            "gid": info.st_gid,
-            "mtime_ns": info.st_mtime_ns,
-        }
+        relative = item.relative_to(path).as_posix()
+        entry = {"path": relative, "metadata": None}
+        if not (stat.S_ISDIR(info.st_mode) and relative in synthetic_dirs):
+            entry["metadata"] = {
+                "mode": stat.S_IMODE(info.st_mode),
+                "uid": info.st_uid,
+                "gid": info.st_gid,
+                "mtime_ns": info.st_mtime_ns,
+                "xattrs": {
+                    name: digest(os.getxattr(item, name, follow_symlinks=False))
+                    for name in sorted(os.listxattr(item, follow_symlinks=False))
+                },
+            }
         entries.append(entry)
         if stat.S_ISDIR(info.st_mode):
             entry["type"] = "directory"
@@ -163,7 +170,11 @@ def describe_payloads(
         item = directory / path
         inventory = None
         if payload.type == "tree":
-            entries = _tree(item, sync=True)
+            entries = _tree(item, sync=True, synthetic_dirs=set(payload.synthetic_dirs))
+            if {entry["path"] for entry in entries if entry["metadata"] is None} != set(
+                payload.synthetic_dirs
+            ):
+                raise CaptureError("synthetic payload paths must be directories")
             size = sum(entry.get("size", 0) for entry in entries)
             inventory_dir.mkdir(parents=True, exist_ok=True)
             inventory_path = inventory_dir / f"{index}.json"
@@ -182,7 +193,7 @@ def describe_payloads(
 
 
 def verify_artifact(run: Path, artifact: Artifact) -> None:
-    """Check a pulled payload's content, paths, types and link topology."""
+    """Check a pulled payload's content, paths, links, and restore metadata."""
     run = run.absolute()
     path = run / _relative(artifact["path"])
     if artifact["type"] == "file":
@@ -199,12 +210,11 @@ def verify_artifact(run: Path, artifact: Artifact) -> None:
                 data = stream.read()
         if digest(data) == artifact["sha256"]:
             expected = json.loads(data)
-            actual = _tree(path, sync=False)
-            keys = ("path", "type", "size", "sha256", "target")
+            synthetic_dirs = {entry["path"] for entry in expected if entry["metadata"] is None}
+            actual = _tree(path, sync=False, synthetic_dirs=synthetic_dirs)
             if (
                 sum(entry.get("size", 0) for entry in actual) == artifact["size"]
-                and [tuple(entry.get(key) for key in keys) for entry in actual]
-                == [tuple(entry.get(key) for key in keys) for entry in expected]
+                and actual == expected
             ):
                 return
     raise CaptureError(f"payload verification failed for {artifact['path']}")

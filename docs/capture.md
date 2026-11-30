@@ -33,12 +33,34 @@ free capacity.
 - **Btrfs** uses one read-only snapshot per configured source subvolume per run,
   shared by components using that subvolume. It materializes the selected paths
   under the component's payload and releases scratch snapshots before ready
-  publication. The spool and configured subvolume must be on the same Btrfs
-  filesystem. The capture account needs permission to create and delete
+  publication. The capture account needs permission to create and delete
   snapshots. For a nested subvolume, exclude its path from the parent selection
   and configure a separate component with its own capture boundary if needed.
   The manifest records the snapshot operation's time interval for each
   component based on it.
+
+Btrfs capture uses the spool for snapshot scratch when it is on the same Btrfs
+filesystem as the subvolume. Set `scratch` when the spool and subvolume are on
+different filesystems. Each Btrfs filesystem can have its own scratch directory,
+and the transfer spool can use an ordinary filesystem such as ext4.
+
+```yaml
+files:
+  assets:
+    path: /srv/example-btrfs/app/assets
+    create:
+      capture:
+        backend: btrfs
+        subvolume: /srv/example-btrfs/app
+        scratch: /srv/example-btrfs/private-snapshots
+```
+
+Create the scratch directory with mode `0700`, owned by the capture account.
+Keep it outside served or selected data. The spool records external scratch
+locations before creating snapshots. Keep those mounts and directories in
+place until a subsequent capture can remove abandoned snapshots, even if you
+change the capture settings in between. A Btrfs policy requires a working
+snapshot destination on the same filesystem as its source.
 
 A selection may name a separate mount as an explicit staging root or use a
 Btrfs boundary rooted at the mounted subvolume. Crossing a mount during a
@@ -56,9 +78,12 @@ The JSON response from `capture-spool list HOST/SOURCE` includes a `runs` array.
 Each entry has an absolute source-host `path`, the parsed `manifest`, and
 `manifest_sha256` for the bytes of `manifest.json`. Ready run directories are
 published atomically under `SPOOL/HOST/SOURCE/ready/RUN_ID`. Use the same ready
-path when retrying a pull. Transfer the directory contents with link, hard-link,
-ownership, permission, ACL, xattr and timestamp preservation. The collector's
-SSH command and rsync must run with access to the private spool.
+path when retrying a pull. Use rsync with `-aHAXX --numeric-ids --modify-window=-1`
+and a receiver that supports nanosecond mtimes. The sender must be able to
+read the private spool and all required attributes. The receiving account and
+filesystem must support the recorded numeric owners, modes, times, ACLs, and
+xattrs as native metadata. For arbitrary numeric owners, this requires
+sufficient privilege on the collector.
 
 After validating the manifest digest and payload and durably publishing the
 collector restore point, call:
@@ -87,18 +112,24 @@ component. The format string identifies the reader used for restore.
 Each artifact identifies its run-relative `path`, `type` (`file` or `tree`),
 `size` in bytes, `sha256` and optional `inventory`. A file's digest covers its
 bytes. A tree's digest covers the associated JSON inventory directly. The
-inventory records each relative path, type, mode, UID, GID and mtime in
-nanoseconds. Regular files record size and SHA-256. Symlinks record their
+inventory records each relative path and type and covers modes, numeric UID
+and GID, and mtime at exact nanosecond precision. It records the name and value
+digest of each xattr, including Linux POSIX access and default ACLs. The tree
+carries the attribute values. Access time can change during copying and
+verification, and change time belongs to the receiving filesystem.
+Regular files record size and SHA-256. Symlinks record their
 literal targets, and subsequent hard links record the relative path of the
 first linked file. Tree size sums the bytes of unique regular files.
 `katchup.manifest.verify_artifact(run_path, artifact)` verifies contents,
-inventory digest, path completeness, types and link relationships.
+inventory digest, path completeness, types, link relationships, and the
+recorded restore metadata.
 
 `filesystem-tree-v1` components have a single tree artifact. Under that tree,
 source paths are relative to `/`. For example, `/srv/example/assets/logo.png`
 appears as `srv/example/assets/logo.png`. `selection` holds the absolute
-`base`, effective `roots`, and `exclusions`. Directories above a selected root
-are present only to locate the root. Observe the saved boundaries during
+`base`, effective `roots`, and `exclusions`. Directories created only to locate
+a selected root have `metadata: null` in the inventory. Verification still
+requires those paths and directory types. Observe the saved boundaries during
 restore, including when removing files in mirror mode.
 
 ## Contributor interface
@@ -116,6 +147,8 @@ Direct output to the private `work.directory`. Close each output after writing
 and return a `ComponentResult` with a stable format name and one or more
 `Payload(relative_path, "file" | "tree")` descriptors. For example, a PostgreSQL
 contributor can return a custom dump file and a separate optional globals file.
+For tree payloads, the optional `synthetic_dirs` argument lists tree-relative
+directory paths that serve solely to locate selected payload data.
 Use additional fields to report actual tool versions, selection boundaries,
 engine and runtime identity, and capture timestamps as applicable. Use
 `katchup.capture.utc_now()` for UTC intervals. The workflow rejects undeclared

@@ -4,11 +4,8 @@ from __future__ import annotations
 
 import os
 import platform
-import stat
-import subprocess
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
 from uuid import uuid4
 
@@ -16,7 +13,7 @@ from katchup.capture_fs import (
     CaptureError,
     CopyBoundary,
     TreeCopy,
-    check_spool_overlap,
+    check_private_overlap,
     inode,
     mount_id,
     mounted_at,
@@ -35,27 +32,10 @@ from katchup.manifest import (
     write_json,
 )
 from katchup.selection import PathSelection
+from katchup.snapshot import btrfs, remove_snapshots, take_snapshot, utc_now
 from katchup.spool import ReadyRun, SourceSpool, directory_lock, remove_tree
 
 DEFAULT_MAX_PENDING = 3
-
-
-def utc_now() -> str:
-    return datetime.now(UTC).isoformat()
-
-
-def _btrfs(*args: str | Path, pass_fds: tuple[int, ...]) -> str:
-    try:
-        result = subprocess.run(
-            ("btrfs", *args), check=True, capture_output=True, text=True,
-            pass_fds=pass_fds, env={**os.environ, "LC_ALL": "C"},
-        )
-    except FileNotFoundError:
-        raise CaptureError("btrfs executable is required for snapshot capture") from None
-    except subprocess.CalledProcessError as exc:
-        error = exc.stderr.strip() or f"exit status {exc.returncode}"
-        raise CaptureError(f"btrfs {' '.join(map(str, args))} failed: {error}") from None
-    return result.stdout.strip()
 
 
 @dataclass
@@ -63,22 +43,18 @@ class _Run:
     path: Path
     spool: Path
     lock_fd: int
+    scratch_roots: frozenset[PurePosixPath]
     snapshots: dict[tuple[int, int], tuple[Path, str, str]] = field(default_factory=dict)
     btrfs_version: str | None = None
 
-    def snapshot(self, boundary_fd: int) -> tuple[Path, str, str]:
+    def snapshot(self, boundary_fd: int, scratch: PurePosixPath | None) -> tuple[Path, str, str]:
         key = inode(os.fstat(boundary_fd))
         if key not in self.snapshots:
-            self.btrfs_version = self.btrfs_version or _btrfs("--version", pass_fds=(self.lock_fd,))
-            snapshots = self.path / ".snapshots"
-            snapshots.mkdir(mode=0o700, exist_ok=True)
-            destination = snapshots / str(len(self.snapshots))
-            started_at = utc_now()
-            _btrfs(
-                "subvolume", "snapshot", "-r", f"/proc/self/fd/{boundary_fd}", destination,
-                pass_fds=(self.lock_fd, boundary_fd),
+            self.btrfs_version = self.btrfs_version or btrfs("--version", pass_fds=(self.lock_fd,))
+            self.snapshots[key] = take_snapshot(
+                self.path, len(self.snapshots), boundary_fd, Path(scratch) if scratch else None,
+                self.lock_fd,
             )
-            self.snapshots[key] = destination, started_at, utc_now()
         return self.snapshots[key]
 
 
@@ -94,7 +70,9 @@ class ComponentWork:
         started = utc_now()
         finished = None
         mounts = read_mounts()
-        check_spool_overlap(selection, self._run.spool, mounts)
+        check_private_overlap(selection, self._run.spool, mounts, "spool")
+        for scratch in self._run.scratch_roots:
+            check_private_overlap(selection, scratch, mounts, "snapshot scratch")
         output = self.directory / "tree"
         output.mkdir()
         copier = TreeCopy(selection, mounts)
@@ -130,7 +108,7 @@ class ComponentWork:
                 for root in selection.roots:
                     visit(root, root.relative_to(boundary), mount, anchor=fd,
                           device=info.st_dev, check_only=True)
-                snapshot_dir, started, finished = self._run.snapshot(fd)
+                snapshot_dir, started, finished = self._run.snapshot(fd, policy.scratch)
             with open_directory(snapshot_dir) as fd:
                 for root in selection.roots:
                     visit(root, root.relative_to(boundary), mount, anchor=fd,
@@ -148,9 +126,16 @@ class ComponentWork:
                 selection.contains(point) or any(root.is_relative_to(point) for root in selection.roots)
             ):
                 raise CaptureError(f"mount topology changed during capture at {point}")
+        synthetic_dirs = {
+            parent.relative_to("/").as_posix()
+            for root in selection.roots
+            for parent in root.parents
+        }
+        if not selection.roots:
+            synthetic_dirs.add(".")
         return ComponentResult(
             "filesystem-tree-v1",
-            (Payload("tree", "tree"),),
+            (Payload("tree", "tree", tuple(sorted(synthetic_dirs))),),
             tools=tools,
             selection={
                 "base": str(selection.base),
@@ -174,22 +159,6 @@ class CaptureResult:
     recovered_partial: int
 
 
-def _remove_snapshots(path: Path, lock_fd: int) -> None:
-    snapshots = path / ".snapshots"
-    if not snapshots.exists():
-        return
-    with open_directory(snapshots):
-        for mount in read_mounts():
-            if mount.is_relative_to(snapshots):
-                raise CaptureError(f"refusing to remove mounted snapshot scratch at {mount}")
-        for item in sorted(snapshots.iterdir()):
-            info = item.lstat()
-            if not stat.S_ISDIR(info.st_mode) or info.st_ino != 256 or not item.name.isdecimal():
-                raise CaptureError(f"unexpected snapshot scratch entry at {item}")
-            _btrfs("subvolume", "delete", "--commit-after", item, pass_fds=(lock_fd,))
-    snapshots.rmdir()
-
-
 def capture_source(
     config: Config,
     selector: str,
@@ -203,11 +172,16 @@ def capture_source(
     spool = SourceSpool(config, selector)
     if max_pending < 1:
         raise ValueError("pending limit must be at least 1")
+    policies = [tree.create.capture for tree in source.files.values()]
+    policies.extend(volume.create.capture for volume in source.volumes.values())
+    scratch_roots = frozenset(
+        policy.scratch for policy in policies if policy is not None and policy.scratch is not None
+    )
     spool.prepare()
     with directory_lock(spool.path) as lock_fd:
         partial = tuple(spool.partial.iterdir())
         for abandoned in partial:
-            _remove_snapshots(abandoned, lock_fd)
+            remove_snapshots(abandoned, lock_fd)
             remove_tree(abandoned)
         fsync_directory(spool.partial)
         ready_count = len(spool.list_ready())
@@ -216,12 +190,17 @@ def capture_source(
                 f"{selector} has {ready_count} unacknowledged ready runs "
                 f"(limit {max_pending}); resume collection before capturing again"
             )
+        if scratch_roots:
+            mounts = read_mounts()
+            for tree in source.files.values():
+                for scratch in scratch_roots:
+                    check_private_overlap(tree.selection, scratch, mounts, "snapshot scratch")
 
         run_id = uuid4().hex
         path = spool.partial / run_id
         path.mkdir(mode=0o700)
         fsync_directory(spool.partial)
-        run = _Run(path, spool.root, lock_fd)
+        run = _Run(path, spool.root, lock_fd, scratch_roots)
         started_at = utc_now()
         components: list[Component] = []
 
@@ -253,7 +232,7 @@ def capture_source(
             contribute("files", name, ComponentWork.capture_tree, tree.selection, tree.create.capture)
         for name, volume in source.volumes.items():
             contribute("volumes", name, volume_capture, volume)
-        _remove_snapshots(path, lock_fd)
+        remove_snapshots(path, lock_fd)
         for parent in (path / "components", path / "verification"):
             if parent.exists():
                 for kind in parent.iterdir():

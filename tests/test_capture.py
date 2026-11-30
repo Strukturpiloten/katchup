@@ -6,6 +6,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+from contextlib import ExitStack
 from dataclasses import replace
 from pathlib import Path
 from time import monotonic, sleep
@@ -111,6 +112,90 @@ def test_real_cli_stages_verifies_and_acknowledges(tmp_path):
     assert execute(config, "capture", SELECTOR, "--max-pending", "2", "--output", "json")[
         "pending_ready"
     ] == 2
+
+
+@pytest.mark.parametrize(
+    "lost", ["mode", "owner", "group", "mtime", "xattr", "acl", "default acl", "link mtime"]
+)
+def test_verification_detects_independent_metadata_loss_after_rsync(tmp_path, lost):
+    rsync = shutil.which("rsync")
+    setfacl = shutil.which("setfacl")
+    if not rsync or (lost in {"acl", "default acl"} and not setfacl):
+        pytest.skip("requires rsync and setfacl for the ACL test")
+    if lost in {"owner", "group"} and os.geteuid() != 0:
+        pytest.skip("requires permission to assign synthetic numerical owners")
+    live = tmp_path / "fixture"
+    live.mkdir()
+    selected = live / "program"
+    selected.write_text("synthetic payload")
+    if lost in {"owner", "group"}:
+        os.chown(selected, 12344, 12346)
+    selected.chmod(0o750)
+    os.setxattr(selected, "user.fixture", b"restore metadata")
+    if lost == "acl":
+        subprocess.run([setfacl, "-m", "u:12345:r--,m:r-x", selected], check=True)
+    ns = 1_700_000_000_123_456_789
+    os.utime(selected, ns=(ns, ns))
+    link = live / "link"
+    link.symlink_to("program")
+    os.utime(link, ns=(ns, ns), follow_symlinks=False)
+    if lost == "default acl":
+        subprocess.run([setfacl, "-m", "d:u:12345:r-x", live], check=True)
+    os.utime(live, ns=(ns, ns))
+    config = configure(tmp_path, files={"fixture": {"path": str(live)}})
+    execute(config, "capture", SELECTOR, "--output", "json")
+    run, = execute(config, "capture-spool", "list", SELECTOR, "--output", "json")["runs"]
+    artifact, = run["manifest"]["components"][0]["artifacts"]
+    pulled = tmp_path / "pulled"
+    subprocess.run(
+        [rsync, "-aHAXX", "--numeric-ids", "--modify-window=-1", f"{run['path']}/", pulled],
+        check=True,
+    )
+    tree = pulled / artifact["path"]
+    # Scaffold directories are required for paths, but carry no restore metadata.
+    (tree / live.parent.relative_to("/")).chmod(0o711)
+    verify_artifact(pulled, artifact)
+
+    copied = tree / selected.relative_to("/")
+    if lost == "mode":
+        copied.chmod(0o600)
+    elif lost == "owner":
+        assert copied.stat().st_uid == 12344
+        os.chown(copied, 12345, -1)
+    elif lost == "group":
+        assert copied.stat().st_gid == 12346
+        os.chown(copied, -1, 12345)
+    elif lost == "mtime":
+        os.utime(copied, ns=(ns, ns + 1))
+    elif lost == "xattr":
+        os.removexattr(copied, "user.fixture")
+    elif lost == "acl":
+        subprocess.run([setfacl, "-b", copied], check=True)
+        assert copied.stat().st_mode & 0o777 == 0o750
+        assert "system.posix_acl_access" not in os.listxattr(copied)
+    elif lost == "default acl":
+        subprocess.run([setfacl, "-k", copied.parent], check=True)
+        assert "system.posix_acl_default" not in os.listxattr(copied.parent)
+    else:
+        os.utime(tree / link.relative_to("/"), ns=(ns, ns + 1), follow_symlinks=False)
+    with pytest.raises(CaptureError, match="verification failed"):
+        verify_artifact(pulled, artifact)
+
+
+def test_plan_reports_snapshot_scratch_and_rejects_it_for_staging(tmp_path):
+    config = configure(
+        tmp_path, files={"selected": {"path": "/srv/example/data"}},
+        capture={"backend": "btrfs", "subvolume": "/srv/example", "scratch": "/srv/private-scratch"},
+    )
+    plan = execute(config, "plan", SELECTOR, "--output", "json")
+    assert plan["files"][0]["capture"]["scratch"] == "/srv/private-scratch"
+    configure(
+        tmp_path, files={"selected": {"path": "/srv/example/data"}},
+        capture={"backend": "staging", "scratch": "/srv/private-scratch"},
+    )
+    result = execute(config, "plan", SELECTOR, check=False)
+    assert result.returncode == 1
+    assert "scratch requires the btrfs capture backend" in " ".join(result.stderr.split())
 
 
 def test_failed_component_and_recovery_do_not_publish_partial_run(tmp_path):
@@ -265,7 +350,9 @@ def test_real_btrfs_cli_reuses_read_only_snapshot_and_checks_nested_subvolumes(m
                 f"tool, args = {btrfs!r}, sys.argv[1:]\n"
                 """subprocess.run([tool, *args], check=True, close_fds=False)
 if args[:3] == ["subvolume", "snapshot", "-r"]:
-    status = subprocess.check_output([tool, "property", "get", "-ts", args[-1], "ro"], text=True)
+    status = subprocess.check_output(
+        [tool, "property", "get", "-ts", args[-1], "ro"], text=True, close_fds=False,
+    )
     assert status.strip() == "ro=true"
 """
                 f"    with Path({str(trace)!r}).open('a') as stream:\n"
@@ -360,3 +447,106 @@ def test_real_cli_survives_a_full_spool_filesystem(tmp_path):
         assert execute(config, "capture", SELECTOR, "--output", "json")["recovered_partial"] == 1
     finally:
         subprocess.run(["umount", spool], check=True)
+
+
+@pytest.mark.skipif(
+    not os.environ.get("KATCHUP_TEST_LOOP_MOUNTS"),
+    reason="requires a private mount namespace and loop mounts for disposable Btrfs and ext4",
+)
+def test_real_cross_filesystem_capture_and_snapshot_recovery(tmp_path):
+    btrfs = shutil.which("btrfs")
+    assert btrfs
+    with ExitStack() as mounts:
+        for name, kind in (("btrfs-one", "btrfs"), ("btrfs-two", "btrfs"), ("spool", "ext4")):
+            image = tmp_path / f"{name}.img"
+            with image.open("wb") as stream:
+                stream.truncate(256 * 1024 * 1024)
+            subprocess.run([f"mkfs.{kind}", "-q", image], check=True)
+            point = tmp_path / name
+            point.mkdir()
+            subprocess.run(["mount", "-t", kind, "-o", "loop", image, point], check=True)
+            mounts.callback(subprocess.run, ["umount", point], check=True)
+
+        (tmp_path / "spool").chmod(0o700)
+        files = {}
+        scratch_roots = []
+        for name in ("btrfs-one", "btrfs-two"):
+            fs = tmp_path / name
+            live = fs / "live"
+            subprocess.run([btrfs, "subvolume", "create", live], check=True)
+            (live / "fixture").write_text(name)
+            scratch = fs / "scratch"
+            scratch.mkdir(mode=0o700)
+            scratch_roots.append(scratch)
+            files[name] = {"path": str(live), "create": {"capture": {
+                "backend": "btrfs", "subvolume": str(live),
+            }}}
+        config = configure(tmp_path, files=files)
+        failure = execute(config, "capture", SELECTOR, check=False)
+        assert failure.returncode == 1 and "Configure capture.scratch" in failure.stderr
+        for tree, scratch in zip(files.values(), scratch_roots, strict=True):
+            tree["create"]["capture"]["scratch"] = str(scratch)
+        files["btrfs-two"]["create"]["capture"]["scratch"] = files["btrfs-two"]["path"]
+        configure(tmp_path, files=files)
+        failure = execute(config, "capture", SELECTOR, check=False)
+        assert failure.returncode == 1 and "overlap the private snapshot scratch" in failure.stderr
+        files["btrfs-two"]["create"]["capture"]["scratch"] = str(scratch_roots[1])
+        configure(tmp_path, files=files)
+        baseline = execute(config, "capture", SELECTOR, "--output", "json")
+        assert baseline["pending_ready"] == 1
+        assert all(not list(directory.iterdir()) for directory in scratch_roots)
+
+        tools = tmp_path / "tools"
+        tools.mkdir()
+        wrapper = tools / "btrfs"
+        marker = tmp_path / "second-snapshot"
+        wrapper.write_text(
+            f"#!{sys.executable}\n"
+            "import subprocess, sys\nfrom pathlib import Path\nfrom time import sleep\n"
+            f"tool, args = {btrfs!r}, sys.argv[1:]\n"
+            "subprocess.run([tool, *args], check=True, close_fds=False)\n"
+            "if args[:3] == ['subvolume', 'snapshot', '-r']:\n"
+            "    if Path(args[-2]).resolve().parent.name == 'btrfs-two':\n"
+            f"        Path({str(marker)!r}).touch()\n"
+            "        sleep(30)\n"
+        )
+        wrapper.chmod(0o700)
+        with subprocess.Popen(
+            [CLI, "--config", config, "capture", SELECTOR],
+            env={**os.environ, "PATH": str(tools) + os.pathsep + os.environ["PATH"]},
+            start_new_session=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        ) as process:
+            try:
+                deadline = monotonic() + 10
+                while not marker.exists() and process.poll() is None and monotonic() < deadline:
+                    sleep(0.01)
+                assert marker.is_file()
+                for scratch in scratch_roots:
+                    saved, = scratch.glob(".katchup-*/snapshot")
+                    assert subprocess.check_output(
+                        [btrfs, "property", "get", "-ts", saved, "ro"], text=True,
+                    ).strip() == "ro=true"
+            finally:
+                if process.poll() is None:
+                    os.killpg(process.pid, signal.SIGKILL)
+                _, stderr = process.communicate(timeout=5)
+            assert process.returncode == -signal.SIGKILL, stderr
+
+        listing = execute(config, "capture-spool", "list", SELECTOR, "--output", "json")
+        assert listing["pending_ready"] == listing["partial"] == 1
+        replacement = tmp_path / "btrfs-two" / "replacement-scratch"
+        replacement.mkdir(mode=0o700)
+        files["btrfs-two"]["create"]["capture"]["scratch"] = str(replacement)
+        configure(tmp_path, files=files)
+        retry = execute(config, "capture", SELECTOR, "--output", "json")
+        assert retry["recovered_partial"] == 1 and retry["pending_ready"] == 2
+        assert all(not list(directory.iterdir()) for directory in [*scratch_roots, replacement])
+        listing = execute(config, "capture-spool", "list", SELECTOR, "--output", "json")
+        for run in listing["runs"]:
+            path = Path(run["path"])
+            assert not (path / ".snapshot-journal").exists()
+            for component in run["manifest"]["components"]:
+                artifact, = component["artifacts"]
+                verify_artifact(path, artifact)
+                selected = (tmp_path / component["name"] / "live" / "fixture").relative_to("/")
+                assert (path / artifact["path"] / selected).read_text() == component["name"]

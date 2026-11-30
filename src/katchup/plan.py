@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import TypedDict
+from typing import NotRequired, TypedDict
 
 from katchup.config import Capture, Config, DatabaseEndpoint
 
@@ -10,6 +10,7 @@ from katchup.config import Capture, Config, DatabaseEndpoint
 class CapturePlan(TypedDict):
     backend: str
     subvolume: str | None
+    scratch: NotRequired[str]
 
 
 class FilePlan(TypedDict):
@@ -62,10 +63,13 @@ class Plan(TypedDict):
 
 
 def _capture(capture: Capture) -> CapturePlan:
-    return {
+    plan: CapturePlan = {
         "backend": capture.backend,
         "subvolume": str(capture.subvolume) if capture.subvolume is not None else None,
     }
+    if capture.scratch is not None:
+        plan["scratch"] = str(capture.scratch)
+    return plan
 
 
 def _target(endpoint: DatabaseEndpoint) -> EndpointPlan:
