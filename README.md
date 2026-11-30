@@ -8,11 +8,20 @@ planning, source-side filesystem and named-volume capture, and collection. Follo
 
 ## Install on the collector or source host
 
-Use Linux, Python 3.13, and uv 0.12.23 or newer. From a checkout in a permanent
-location, prepare the environment and install a launcher for the current user.
+Use Linux and [uv 0.13.10](https://github.com/astral-sh/uv/releases/tag/0.13.10),
+the version tested in CI. Katchup requires Python 3.15 or later. The checkout
+selects the Python 3.15 series, including its patch releases. If a matching
+interpreter is missing, uv automatically downloads a managed Python build when
+one is available for the host's architecture and libc. The download has been
+verified on x86-64 Linux with glibc. Use `uv python list --only-downloads 3.15`
+to check availability on your host. The first setup needs network access to
+download Python and dependencies that are missing locally.
+
+From a checkout in a permanent location, prepare the environment and install
+a launcher for the current user.
 
 ```sh
-uv sync --locked --python 3.13 --no-dev --no-editable
+uv sync --locked --no-dev --no-editable
 .venv/bin/katchup self install
 .venv/bin/katchup --help
 ```
@@ -105,9 +114,13 @@ database examples and recovery behavior.
 
 ## Development
 
+Run these commands from the checkout with uv 0.13.10. uv selects Python 3.15
+from `.python-version` and uses the committed dependency lockfile.
+
 ```sh
-uv sync --locked --python 3.13
-.venv/bin/pytest
+uv sync --locked
+.venv/bin/python -m pytest
+uv build --no-sources
 ```
 
 Katchup is licensed under the GNU AGPL v3. See [LICENSE](LICENSE).
