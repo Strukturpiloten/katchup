@@ -11,6 +11,7 @@ from pathlib import Path, PurePosixPath
 from katchup.capture_fs import CaptureError
 from katchup.config import Host
 from katchup.run_verification import RUN_ID, SHA256, manifest_identity
+from katchup.spool import RequestStatus
 
 _SSH = (
     "ssh", "-T",
@@ -32,7 +33,16 @@ class RemoteRun:
     path: PurePosixPath
 
 
-def _run(command: tuple[str, ...], action: str, alias: str, lock_fd: int | None) -> str:
+class RemoteCommandError(CaptureError):
+    def __init__(self, message: str, returncode: int):
+        super().__init__(message)
+        self.returncode = returncode
+
+
+def _run(
+    command: tuple[str, ...], action: str, alias: str, lock_fd: int | None,
+    *, timeout: float | None = None,
+) -> str:
     env = {**os.environ, "LC_ALL": "C"}
     for key in ("RSYNC_OLD_ARGS", "RSYNC_ICONV", "RSYNC_PARTIAL_DIR"):
         env.pop(key, None)
@@ -40,17 +50,19 @@ def _run(command: tuple[str, ...], action: str, alias: str, lock_fd: int | None)
         result = subprocess.run(
             command, capture_output=True, text=True, errors="replace",
             check=True, stdin=subprocess.DEVNULL, env=env,
-            pass_fds=() if lock_fd is None else (lock_fd,),
+            pass_fds=() if lock_fd is None else (lock_fd,), timeout=timeout,
         )
     except FileNotFoundError:
         raise CaptureError(f"{command[0]} is required for collection") from None
+    except subprocess.TimeoutExpired:
+        raise CaptureError(f"{action} via {alias}: timed out") from None
     except subprocess.CalledProcessError as error:
         diagnostic = error.stderr.strip() or f"exit status {error.returncode}"
         if "Host key verification failed" in diagnostic or "HOST IDENTIFICATION HAS CHANGED" in diagnostic:
             diagnostic = f"SSH host key verification failed. {diagnostic}"
         elif "Permission denied (publickey" in diagnostic:
             diagnostic = f"SSH public-key authentication failed. {diagnostic}"
-        raise CaptureError(f"{action} via {alias}: {diagnostic}") from None
+        raise RemoteCommandError(f"{action} via {alias}: {diagnostic}", error.returncode) from None
     return result.stdout
 
 
@@ -69,13 +81,47 @@ class SSHTransport:
         self.ready = host.spool / selector / "ready"
         self.bandwidth_limit = bandwidth_limit
 
-    def _spool(self, action: str, lock_fd: int | None, *args: str) -> object:
+    def _spool(
+        self, action: str, lock_fd: int | None, *args: str, timeout: float | None = None,
+    ) -> object:
         command = shlex.join(("katchup", "capture-spool", action, self.selector, *args, "--output", "json"))
-        output = _run((*_SSH, "--", self.alias, command), f"spool {action} for {self.selector}", self.alias, lock_fd)
+        options = {} if timeout is None else {"timeout": timeout}
+        output = _run(
+            (*_SSH, "--", self.alias, command), f"spool {action} for {self.selector}", self.alias,
+            lock_fd, **options,
+        )
         try:
             return json.loads(output)
         except (ValueError, RecursionError):
             raise CaptureError(f"invalid spool {action} response for {self.selector} via {self.alias}") from None
+
+    def _capture_status(
+        self, action: str, request_id: str, lock_fd: int, *, timeout: float | None = None,
+    ) -> RequestStatus:
+        result = self._spool(action, lock_fd, request_id, timeout=timeout)
+        if (
+            isinstance(result, dict) and result.get("selector") == self.selector
+            and result.get("request_id") == request_id
+            and {"status", "run_id", "manifest_sha256"} <= result.keys()
+        ):
+            status, run_id, checksum = (result.get(key) for key in ("status", "run_id", "manifest_sha256"))
+            if status in ("ready", "acknowledged"):
+                if (
+                    isinstance(run_id, str) and RUN_ID.fullmatch(run_id)
+                    and isinstance(checksum, str) and SHA256.fullmatch(checksum)
+                ):
+                    return RequestStatus(self.selector, request_id, status, run_id, checksum)
+            else:
+                transient = ("unknown", "busy", "interrupted") if action == "status" else ("busy", "backlog_full")
+                if status in transient and run_id is None and checksum is None:
+                    return RequestStatus(self.selector, request_id, status)
+        raise CaptureError(f"invalid spool {action} response for {self.selector} request {request_id}")
+
+    def request_capture(self, request_id: str, lock_fd: int) -> RequestStatus:
+        return self._capture_status("request", request_id, lock_fd)
+
+    def capture_status(self, request_id: str, lock_fd: int, *, timeout: float) -> RequestStatus:
+        return self._capture_status("status", request_id, lock_fd, timeout=timeout)
 
     def list_ready(self, lock_fd: int | None = None) -> tuple[RemoteRun, ...]:
         output = self._spool("list", lock_fd)

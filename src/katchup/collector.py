@@ -15,11 +15,14 @@ class CollectionResult:
     pruned: tuple[str, ...]
 
 
-def collect_source(storage: BtrfsStorage, transport: SSHTransport, retention: Retention) -> CollectionResult:
+def collect_source(
+    storage: BtrfsStorage, transport: SSHTransport, retention: Retention,
+    *, expected: tuple[str, str] | None = None,
+) -> CollectionResult:
     selector = transport.selector
     with storage.source(selector, create=True) as history:
         try:
-            result = _collect(history, transport, retention)
+            result = _collect(history, transport, retention, expected)
         except (CaptureError, OSError, KeyboardInterrupt) as error:
             try:
                 history.record_collection_failure(str(error) or "collection interrupted")
@@ -31,9 +34,23 @@ def collect_source(storage: BtrfsStorage, transport: SSHTransport, retention: Re
         return result
 
 
-def _collect(history: SourceHistory, transport: SSHTransport, retention: Retention) -> CollectionResult:
+def _collect(
+    history: SourceHistory, transport: SSHTransport, retention: Retention,
+    expected: tuple[str, str] | None,
+) -> CollectionResult:
     selector = history.selector
     ready = {run.run_id: run for run in transport.list_ready(history.lock_fd)}
+    retained = history.list_runs()
+    if expected is not None:
+        run_id, checksum = expected
+        remote = ready.get(run_id)
+        local = next((run for run in retained if run.run_id == run_id), None)
+        receipt = history.receipt(run_id)
+        digests = [run.manifest_sha256 for run in (remote, local) if run is not None]
+        if receipt is not None:
+            digests.append(receipt)
+        if not digests or any(digest != checksum for digest in digests):
+            raise CaptureError(f"missing run or manifest digest mismatch for {selector} run {run_id}")
     published, acknowledged = [], []
 
     def acknowledge(run: RetainedRun) -> None:
@@ -43,7 +60,7 @@ def _collect(history: SourceHistory, transport: SSHTransport, retention: Retenti
         history.record_acknowledgement(run)
         acknowledged.append(run.run_id)
 
-    for run in history.list_runs():
+    for run in retained:
         remote = ready.pop(run.run_id, None)
         receipt = history.receipt(run.run_id)
         if (
@@ -65,4 +82,6 @@ def _collect(history: SourceHistory, transport: SSHTransport, retention: Retenti
         acknowledge(run)
         pruned.extend(history.prune(retention))
 
+    if expected is not None and history.receipt(run_id) != checksum:
+        raise CaptureError(f"missing local acknowledgement for {selector} run {run_id}")
     return CollectionResult(tuple(published), tuple(acknowledged), tuple(pruned))

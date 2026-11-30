@@ -10,6 +10,7 @@ from rich.text import Text
 from typer.completion import completion_init
 from typer.core import TyperGroup
 
+from katchup.backup_cli import backup
 from katchup.capture_cli import capture, spool_app
 from katchup.collect_cli import collect
 from katchup.completion_cli import completion_app, legacy_install, legacy_show
@@ -92,6 +93,7 @@ def doctor(
         raise typer.Exit(1)
 
 
+app.command()(backup)
 app.command()(backups)
 app.command()(inventory)
 app.command()(status)

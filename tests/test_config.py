@@ -54,6 +54,16 @@ def test_rejects_malformed_selector(documents, selector):
         load_config(documents[0]).source(selector)
 
 
+def test_hosts_and_sources_keep_declaration_order(documents):
+    global_path, host_path = documents
+    global_path.write_text(global_path.read_text().replace("[hosts/demo.yaml]", "[hosts/zeta.yaml, hosts/demo.yaml]"))
+    host = host_path.read_text()
+    (host_path.parent / "zeta.yaml").write_text(host + "  alpha:\n    files:\n      doc: {path: /srv/alpha}\n")
+    config = load_config(global_path)
+    assert tuple(config.hosts) == ("zeta", "demo")
+    assert tuple(config.hosts["zeta"].sources) == ("site", "alpha")
+
+
 @pytest.mark.parametrize(
     ("target", "before", "after", "message"),
     [

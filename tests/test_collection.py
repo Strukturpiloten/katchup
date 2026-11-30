@@ -44,6 +44,8 @@ def backend(monkeypatch):
         elif args[:3] == ("subvolume", "delete", "--commit-after"):
             del subvolumes[args[-1].stat().st_ino]
             shutil.rmtree(args[-1])
+        elif args[:3] == ("property", "set", "-ts") and args[-2:] == ("ro", "false"):
+            subvolumes[args[3].stat().st_ino] = False
         else:
             pytest.fail(f"unexpected Btrfs call {args}")
         return ""
@@ -51,7 +53,8 @@ def backend(monkeypatch):
     def fake_subvolume(self, path, *, readonly):
         if not path.exists():
             return False
-        assert subvolumes[path.stat().st_ino] == readonly
+        if readonly is not None:
+            assert subvolumes[path.stat().st_ino] == readonly
         return True
 
     monkeypatch.setattr(storage.SourceHistory, "_subvolume", fake_subvolume)
@@ -528,31 +531,37 @@ def test_source_retention_override_applies_to_cli(site):
     assert [run.run_id for run in site.history.list_runs()] == ids[:0:-1]
 
 
-def test_prune_resumes_waiting_for_storage_cleanup(site, monkeypatch):
+@pytest.mark.parametrize("interrupt_before_delete", [True, False])
+def test_prune_resumes_after_interruption(site, monkeypatch, interrupt_before_delete):
     site.host_config.write_text(site.host_config.read_text().replace("daily: 2", "daily: 1"))
     prior = site.capture(datetime(2025, 1, 1, tzinfo=UTC))
     assert site.cli().exit_code == 0
     newest = site.capture(datetime(2025, 1, 2, tzinfo=UTC))
     command = storage.SourceHistory._btrfs
     cleanup = []
+    interrupted = False
 
     def interrupt(history, *args):
+        nonlocal interrupted
         if args[:2] == ("subvolume", "sync"):
             cleanup.append(args)
-            if len(cleanup) == 1:
-                raise CaptureError("synthetic interruption waiting for Btrfs cleanup")
+        fail_on = ("subvolume", "delete", "--commit-after") if interrupt_before_delete else ("subvolume", "sync")
+        if not interrupted and args[:len(fail_on)] == fail_on:
+            if not interrupt_before_delete or args[-1].name == "snapshot":
+                interrupted = True
+                raise CaptureError("synthetic interruption during retention")
         return command(history, *args)
 
     monkeypatch.setattr(storage.SourceHistory, "_btrfs", interrupt)
     failed = site.cli()
-    assert failed.exit_code == 1 and "interruption waiting for Btrfs cleanup" in failed.stdout
+    assert failed.exit_code == 1 and "interruption during retention" in failed.stdout
     assert [run.run_id for run in site.history.list_runs()] == [newest]
     retired = site.state / "partial" / f".pruned-{prior}"
-    assert retired.is_dir() and not (retired / "snapshot").exists()
+    assert retired.is_dir() and (retired / "snapshot").exists() == interrupt_before_delete
 
     recovered = site.cli()
     assert recovered.exit_code == 0, recovered.output
-    assert len(cleanup) == 2 and not retired.exists()
+    assert len(cleanup) == (1 if interrupt_before_delete else 2) and not retired.exists()
     assert [run.run_id for run in site.history.list_runs()] == [newest]
 
 
