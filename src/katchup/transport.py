@@ -32,14 +32,15 @@ class RemoteRun:
     path: PurePosixPath
 
 
-def _run(command: tuple[str, ...], action: str, alias: str, lock_fd: int) -> str:
+def _run(command: tuple[str, ...], action: str, alias: str, lock_fd: int | None) -> str:
     env = {**os.environ, "LC_ALL": "C"}
     for key in ("RSYNC_OLD_ARGS", "RSYNC_ICONV", "RSYNC_PARTIAL_DIR"):
         env.pop(key, None)
     try:
         result = subprocess.run(
             command, capture_output=True, text=True, errors="replace",
-            check=True, stdin=subprocess.DEVNULL, env=env, pass_fds=(lock_fd,),
+            check=True, stdin=subprocess.DEVNULL, env=env,
+            pass_fds=() if lock_fd is None else (lock_fd,),
         )
     except FileNotFoundError:
         raise CaptureError(f"{command[0]} is required for collection") from None
@@ -68,7 +69,7 @@ class SSHTransport:
         self.ready = host.spool / selector / "ready"
         self.bandwidth_limit = bandwidth_limit
 
-    def _spool(self, action: str, lock_fd: int, *args: str) -> object:
+    def _spool(self, action: str, lock_fd: int | None, *args: str) -> object:
         command = shlex.join(("katchup", "capture-spool", action, self.selector, *args, "--output", "json"))
         output = _run((*_SSH, "--", self.alias, command), f"spool {action} for {self.selector}", self.alias, lock_fd)
         try:
@@ -76,7 +77,7 @@ class SSHTransport:
         except (ValueError, RecursionError):
             raise CaptureError(f"invalid spool {action} response for {self.selector} via {self.alias}") from None
 
-    def list_ready(self, lock_fd: int) -> tuple[RemoteRun, ...]:
+    def list_ready(self, lock_fd: int | None = None) -> tuple[RemoteRun, ...]:
         output = self._spool("list", lock_fd)
         if (
             not isinstance(output, dict) or output.get("selector") != self.selector

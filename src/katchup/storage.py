@@ -2,9 +2,10 @@
 
 import json
 import os
+import stat
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Iterator
 
@@ -61,7 +62,9 @@ class BtrfsStorage:
         return fsid, mount
 
     @contextmanager
-    def source(self, selector: str, *, create: bool = False) -> Iterator["SourceHistory"]:
+    def source(
+        self, selector: str, *, create: bool = False, blocking: bool = True,
+    ) -> Iterator["SourceHistory"]:
         """Hold the source lock for a sequence of reads and mutations."""
         host, name = _selector_parts(selector)
         path = self.history / host / name
@@ -69,7 +72,7 @@ class BtrfsStorage:
         filesystem = self._filesystem()
         for directory in (self.history, path.parent, path):
             private_directory(directory, create=create)
-        with directory_lock(path, blocking=True) as lock_fd:
+        with directory_lock(path, blocking=blocking) as lock_fd:
             history = SourceHistory(path, selector, lock_fd)
             for directory in (path, history.partial, history.published, history.receipts):
                 private_directory(directory, create=create)
@@ -78,39 +81,41 @@ class BtrfsStorage:
                         raise CaptureError(f"unexpected mount in collector history at {directory}")
             yield history
 
+    def list_sources(self) -> tuple[str, ...]:
+        """Discover source histories even after their configuration is removed."""
+        try:
+            private_directory(self.root, create=False)
+            self._filesystem()
+            private_directory(self.history, create=False)
+        except FileNotFoundError:
+            return ()
+        selectors = []
+        for host in sorted(self.history.iterdir()):
+            if IDENTIFIER.fullmatch(host.name):
+                private_directory(host, create=False)
+                selectors.extend(
+                    f"{host.name}/{source.name}"
+                    for source in sorted(host.iterdir()) if IDENTIFIER.fullmatch(source.name)
+                )
+        return tuple(selectors)
+
     def list_runs(self, selector: str | None = None) -> tuple[RetainedRun, ...]:
         """List published snapshots newest first. Unconfigured selectors still work."""
-        if selector is None:
-            try:
-                private_directory(self.root, create=False)
-                self._filesystem()
-                private_directory(self.history, create=False)
-            except FileNotFoundError:
-                return ()
-            selectors = []
-            for host in sorted(self.history.iterdir()):
-                if IDENTIFIER.fullmatch(host.name):
-                    private_directory(host, create=False)
-                    selectors.extend(
-                        f"{host.name}/{source.name}"
-                        for source in sorted(host.iterdir()) if IDENTIFIER.fullmatch(source.name)
-                    )
-        else:
-            selectors = [selector]
         runs = []
-        for name in selectors:
-            with self._list_source(name) as history:
+        for name in self.list_sources() if selector is None else (selector,):
+            with self.read_source(name) as history:
                 if history is not None:
                     runs.extend(history.list_runs())
         return tuple(sorted(runs, key=lambda run: (run.captured_at, run.run_id, run.selector), reverse=True))
 
     @contextmanager
-    def _list_source(self, selector: str) -> Iterator["SourceHistory | None"]:
+    def read_source(self, selector: str, *, blocking: bool = True) -> Iterator["SourceHistory | None"]:
+        """Lock existing history without creating any storage."""
         # A source can be new or absent, but a missing manifest inside a listed
         # run is an error and must reach the caller.
         with ExitStack() as stack:
             try:
-                history = stack.enter_context(self.source(selector))
+                history = stack.enter_context(self.source(selector, blocking=blocking))
             except FileNotFoundError:
                 history = None
             yield history
@@ -119,7 +124,7 @@ class BtrfsStorage:
     def open_run(self, selector: str, run_id: str) -> Iterator[RetainedRun]:
         """Keep the selected payload available until the reader finishes."""
         _run_id(run_id)
-        with self._list_source(selector) as history:
+        with self.read_source(selector) as history:
             run = history.read(run_id) if history is not None else None
             if run is None:
                 raise CaptureError(f"no retained run {run_id} for {selector}")
@@ -133,6 +138,7 @@ class SourceHistory:
         self.partial = path / "partial"
         self.published = path / "published"
         self.receipts = path / "acknowledged"
+        self.failure = path / "collection-failure.json"
         self.selector = selector
         self.lock_fd = lock_fd
 
@@ -240,6 +246,51 @@ class SourceHistory:
         write_json(temporary, run.manifest_sha256)
         temporary.rename(path)
         fsync_directory(self.receipts)
+
+    def last_acknowledged_at(self) -> datetime | None:
+        latest = None
+        for path in self.receipts.iterdir():
+            if RUN_ID.fullmatch(path.name):
+                info = path.lstat()
+                if not stat.S_ISREG(info.st_mode):
+                    raise CaptureError(f"expected a regular acknowledgement receipt at {path}")
+                stamp = info.st_mtime
+                if latest is None or stamp > latest:
+                    latest = stamp
+        return None if latest is None else datetime.fromtimestamp(latest, UTC)
+
+    def partial_run_ids(self) -> tuple[str, ...]:
+        return tuple(sorted(path.name for path in self.partial.iterdir() if RUN_ID.fullmatch(path.name)))
+
+    def collection_failure(self) -> dict[str, str] | None:
+        try:
+            raw = read_regular(self.failure)
+        except FileNotFoundError:
+            return None
+        try:
+            record = json.loads(raw)
+        except (ValueError, RecursionError):
+            record = None
+        if (
+            isinstance(record, dict) and record.get("version") == 1
+            and isinstance(record.get("failed_at"), str) and isinstance(record.get("error"), str)
+        ):
+            return {"failed_at": record["failed_at"], "error": record["error"]}
+        raise CaptureError(f"invalid collection failure record at {self.failure}")
+
+    def record_collection_failure(self, error: str) -> None:
+        temporary = self.failure.with_suffix(".tmp")
+        temporary.unlink(missing_ok=True)
+        write_json(temporary, {"version": 1, "failed_at": datetime.now(UTC).isoformat(), "error": error})
+        temporary.replace(self.failure)
+        fsync_directory(self.failure.parent)
+
+    def clear_collection_failure(self) -> None:
+        try:
+            self.failure.unlink()
+        except FileNotFoundError:
+            return
+        fsync_directory(self.failure.parent)
 
     def _delete_pruned_snapshot(self, container: Path) -> None:
         run_id = _run_id(container.name.removeprefix(".pruned-"))

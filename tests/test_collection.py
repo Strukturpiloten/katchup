@@ -155,6 +155,9 @@ class Site:
     def cli(self, *args):
         return CliRunner().invoke(app, ["--config", str(self.config_path), "collect", *args, "--output", "json"])
 
+    def report(self, *args):
+        return CliRunner().invoke(app, ["--config", str(self.config_path), *args])
+
     def pulls(self):
         return [command for command, _ in self.calls if command[0] == "rsync"]
 
@@ -240,6 +243,164 @@ def test_lost_ack_after_remote_cleanup_survives_restart(site):
         "selector": SELECTOR, "ok": True, "published": [], "acknowledged": [run_id], "pruned": [],
     }
     assert len(site.pulls()) == 1 and snapshot.stat().st_ino == inode
+
+
+def test_backups_show_retired_local_history_and_remote_unknowns(site, monkeypatch):
+    older = site.capture(datetime(2025, 1, 1, tzinfo=UTC))
+    newer = site.capture(datetime(2025, 1, 2, tzinfo=UTC))
+    assert site.cli().exit_code == 0
+
+    pending = site.capture(datetime(2025, 1, 3, tzinfo=UTC))
+
+    def remote_calls(command, action, alias, lock_fd):
+        assert command[0] == "ssh" and " list " in command[-1]
+        return site.command(command, action, alias, lock_fd)
+
+    monkeypatch.setattr(transport, "_run", remote_calls)
+    result = site.report("backups", SELECTOR, "--remote", "--output", "json")
+    assert result.exit_code == 0, result.output
+    source = json.loads(result.stdout)["sources"][0]
+    assert source["configured"] is True
+    assert [run["run_id"] for run in source["runs"]] == [newer, older]
+    assert source["runs"][0]["captured_at"] == "2025-01-02T00:00:00+00:00"
+    assert [(part["kind"], part["name"]) for part in source["runs"][0]["components"]] == [("files", "site")]
+    assert source["remote"] == {
+        "state": "known", "pending": [{"run_id": pending, "captured_at": "2025-01-03T00:00:00+00:00"}],
+        "error": None,
+    }
+
+    def unreachable(*args):
+        raise CaptureError("synthetic host unreachable")
+
+    monkeypatch.setattr(transport, "_run", unreachable)
+    result = site.report("backups", "--remote", "--output", "json")
+    assert result.exit_code == 0, result.output
+    unreachable_source = json.loads(result.stdout)["sources"][0]
+    assert unreachable_source["runs"] == source["runs"]
+    assert unreachable_source["remote"] == {
+        "state": "unknown", "pending": None, "error": "synthetic host unreachable",
+    }
+    text_report = site.report("backups", "--remote")
+    assert "Remote queue unknown" in text_report.stdout
+    assert newer in text_report.stdout
+
+    site.config_path.write_text(site.config_path.read_text().replace("[demo.yaml]", "[]"))
+    result = site.report("backups", "--output", "json")
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.stdout) == {
+        "version": 1, "sources": [{
+            "selector": SELECTOR, "configured": False, "runs": source["runs"],
+            "remote": {"state": "retired", "pending": None, "error": None},
+        }],
+    }
+    assert "(retired)" in site.report("backups", SELECTOR).stdout
+
+
+def test_status_reports_failures_and_pending_work_until_retry_succeeds(site):
+    initial = site.capture(datetime(2025, 1, 1, tzinfo=UTC))
+    assert site.cli().exit_code == 0
+    acknowledged_at = datetime(2025, 2, 1, tzinfo=UTC)
+    os.utime(site.state / "acknowledged" / initial, (acknowledged_at.timestamp(),) * 2)
+    published = site.capture(datetime(2025, 1, 2, tzinfo=UTC))
+    unfinished = site.capture(datetime(2025, 1, 3, tzinfo=UTC))
+
+    def fail_ack(run_id):
+        assert run_id == published
+        raise CaptureError("synthetic acknowledgement failure")
+
+    site.before_ack = fail_ack
+    assert site.cli().exit_code == 1
+    with site.history.source(SELECTOR) as history:
+        history.staging(unfinished)
+
+    call_count = len(site.calls)
+    offline = site.report("status", "--output", "json")
+    assert offline.exit_code == 0, offline.output
+    assert len(site.calls) == call_count
+    status = json.loads(offline.stdout)["sources"][0]
+    assert status["local_state"] == "known"
+    assert status["last_successful_collection"] == acknowledged_at.isoformat()
+    assert status["last_failure"]["error"] == "synthetic acknowledgement failure"
+    assert datetime.fromisoformat(status["last_failure"]["failed_at"]).utcoffset() is not None
+    assert status["pending_transfers"] == [unfinished]
+    assert status["pending_acknowledgements"] == [published]
+    assert status["remote"] == {"state": "not_checked", "pending": None, "error": None}
+
+    remote = site.report("status", SELECTOR, "--remote", "--output", "json")
+    assert remote.exit_code == 0, remote.output
+    assert len(site.calls) == call_count + 1
+    assert [run["run_id"] for run in json.loads(remote.stdout)["sources"][0]["remote"]["pending"]] == [unfinished]
+
+    site.before_ack = lambda run_id: None
+    assert site.cli().exit_code == 0
+    retried = site.report("status", SELECTOR, "--remote", "--output", "json")
+    assert retried.exit_code == 0, retried.output
+    status = json.loads(retried.stdout)["sources"][0]
+    assert status["last_successful_collection"] > acknowledged_at.isoformat()
+    assert status["last_failure"] is None
+    assert status["pending_transfers"] == status["pending_acknowledgements"] == []
+    assert status["remote"] == {"state": "known", "pending": [], "error": None}
+
+
+@pytest.mark.parametrize("check_remote", [False, True])
+def test_status_reports_busy_source_and_continues(site, monkeypatch, check_remote):
+    site.host_config.write_text(site.host_config.read_text() + (
+        "  spare:\n    files:\n      assets: {path: /srv/example-assets}\n"
+    ))
+    remote_calls = []
+
+    def list_spare(command, action, alias, lock_fd):
+        assert lock_fd is None
+        assert command[-1].split()[3] == "demo/spare"
+        remote_calls.append(alias)
+        return '{"selector": "demo/spare", "runs": []}'
+
+    monkeypatch.setattr(transport, "_run", list_spare)
+    args = ("--remote",) if check_remote else ()
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        with site.history.source(SELECTOR, create=True):
+            result = pool.submit(site.report, "status", *args, "--output", "json").result(timeout=5)
+            rendered = pool.submit(site.report, "status", SELECTOR).result(timeout=5)
+
+    assert result.exit_code == 0, result.output
+    assert "Source history is busy" in rendered.stdout
+    assert "None recorded" not in rendered.stdout
+    busy, spare = json.loads(result.stdout)["sources"]
+    assert busy == {
+        "selector": SELECTOR, "configured": True, "local_state": "busy",
+        "last_successful_collection": None, "pending_transfers": None,
+        "pending_acknowledgements": None, "last_failure": None,
+        "remote": {
+            "state": "unknown" if check_remote else "not_checked",
+            "pending": None, "error": "source history is busy" if check_remote else None,
+        },
+    }
+    assert spare["selector"] == "demo/spare"
+    assert spare["local_state"] == "known"
+    assert spare["pending_transfers"] == []
+    assert remote_calls == (["source-demo"] if check_remote else [])
+
+
+def test_remote_status_reconciles_with_collection_during_ssh_query(site, monkeypatch):
+    newer = site.capture(datetime(2025, 1, 2, tzinfo=UTC))
+    assert site.cli().exit_code == 0
+    older = site.capture(datetime(2025, 1, 1, tzinfo=UTC))
+    host, _ = site.config.source(SELECTOR)
+
+    def status_query(command, action, alias, lock_fd):
+        response = site.command(command, action, alias, lock_fd)
+        if lock_fd is None:
+            collected = collect_source(site.history, transport.SSHTransport(host, SELECTOR), Retention(1, 0, 0))
+            assert collected.published == collected.pruned == (older,)
+        return response
+
+    monkeypatch.setattr(transport, "_run", status_query)
+    result = site.report("status", SELECTOR, "--remote", "--output", "json")
+    assert result.exit_code == 0, result.output
+    status = json.loads(result.stdout)["sources"][0]
+    assert status["local_state"] == "known"
+    assert status["remote"] == {"state": "known", "pending": [], "error": None}
+    assert [run.run_id for run in site.history.list_runs()] == [newer]
 
 
 @pytest.mark.parametrize("fail_sync", [1, 2])

@@ -1,6 +1,5 @@
 """Console entry point and shared command settings."""
 
-import os
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Annotated
@@ -12,10 +11,12 @@ from typer.core import TyperGroup
 
 from katchup.capture_cli import capture, spool_app
 from katchup.collect_cli import collect
+from katchup.config import default_config_path
 from katchup.diagnostics import Operation, check_tools
 from katchup.install import install_launcher
 from katchup.plan_cli import plan
 from katchup.rendering import OutputFormat, Renderer
+from katchup.report_cli import backups, inventory, status
 
 
 class AlphabeticalGroup(TyperGroup):
@@ -43,14 +44,6 @@ self_app = typer.Typer(
 class CLIContext:
     config_path: Path
     renderer: Renderer
-
-
-def default_config_path() -> Path:
-    xdg_config = os.environ.get("XDG_CONFIG_HOME")
-    config_home = Path(xdg_config) if xdg_config else Path.home() / ".config"
-    if not config_home.is_absolute():
-        config_home = Path.home() / ".config"
-    return config_home / "katchup" / "config.yaml"
 
 
 @app.callback()
@@ -92,6 +85,9 @@ def doctor(
         raise typer.Exit(1)
 
 
+app.command()(backups)
+app.command()(inventory)
+app.command()(status)
 app.command()(plan)
 app.command()(capture)
 app.command()(collect)

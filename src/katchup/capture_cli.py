@@ -10,11 +10,11 @@ from rich.text import Text
 from katchup.capture import DEFAULT_MAX_PENDING, capture_source
 from katchup.capture_db import capture_database
 from katchup.capture_fs import CaptureError
+from katchup.completion import Selector
 from katchup.config import ConfigError, load_config
 from katchup.rendering import OutputFormat
 from katchup.spool import SourceSpool
 
-Selector = Annotated[str, typer.Argument(help="Source selector (HOST/SOURCE).")]
 Output = Annotated[OutputFormat, typer.Option(help="Report format.")]
 spool_app = typer.Typer(help="List and acknowledge ready source runs.", no_args_is_help=True)
 

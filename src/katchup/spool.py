@@ -36,6 +36,10 @@ def private_directory(path: Path, *, create: bool) -> None:
             raise CaptureError(f"expected a directory owned by the capture account with mode 0700 at {path}")
 
 
+class DirectoryBusy(CaptureError):
+    """An exclusive directory lock is already held."""
+
+
 @contextmanager
 def directory_lock(path: Path, *, blocking: bool = False) -> Iterator[int]:
     with open_directory(path) as fd:
@@ -43,7 +47,7 @@ def directory_lock(path: Path, *, blocking: bool = False) -> Iterator[int]:
         try:
             fcntl.flock(fd, flags)
         except BlockingIOError:
-            raise CaptureError(f"another capture is already running for {path.parent.name}/{path.name}") from None
+            raise DirectoryBusy(f"another capture is already running for {path.parent.name}/{path.name}") from None
         yield fd
 
 
