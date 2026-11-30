@@ -61,6 +61,9 @@ Declare a reference separately under `create.credentials` or `restore.credential
 
 Use a private, client-native credentials file, such as a MariaDB option file or a PostgreSQL password file. Keep passwords and private keys in protected files or OpenSSH configuration outside katchup YAML. Operations must keep secret contents out of process arguments, manifests, and diagnostics. The planner omits credential paths from both output formats.
 
+See [Database capture](database-capture.md) for setup examples, verification,
+and the saved formats.
+
 ## Named volumes
 
 Each entry under `volumes` declares an `engine`, a runtime `name`, and a `create.method`.

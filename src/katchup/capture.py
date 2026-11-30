@@ -65,6 +65,11 @@ class ComponentWork:
     directory: Path
     _run: _Run = field(repr=False)
 
+    @property
+    def lock_fd(self) -> int:
+        """Source lock to pass to children that could outlive the capture process."""
+        return self._run.lock_fd
+
     def capture_tree(self, selection: PathSelection, policy: Capture) -> ComponentResult:
         """Capture a file selection or a resolved volume mountpoint."""
         if policy.scratch is not None and policy.scratch not in self._run.scratch_roots:
