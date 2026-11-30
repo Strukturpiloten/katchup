@@ -17,7 +17,7 @@ katchup --config examples/config.yaml plan demo/site --output json
 | `host_files` | Required list of `.yaml` or `.yml` files. Relative references start in the global file's directory. |
 | `storage.backend` | Required. Version 1 uses `btrfs` on the collector. |
 | `storage.path` | Required absolute directory for collector history. |
-| `retention.daily`, `weekly`, `monthly` | Optional counts by period. Defaults are 7, 4, and 12. A count of zero disables that tier. |
+| `retention.daily`, `weekly`, `monthly` | Default counts by period for each source. Defaults are 7, 4, and 12. A count of zero disables that tier. |
 
 ## Host file
 
@@ -25,7 +25,9 @@ A host declares `version: 1`, a key-authenticated OpenSSH `ssh_alias`, the absol
 
 The filename stem and the source mapping key form the selector. For example, the entry `site` in `hosts/demo.yaml` is `demo/site`. The selector stays the same when an SSH alias, path, or container name changes. Host stems must be unique, including across directories and extensions. Identifiers for hosts, sources, and components are case sensitive. Start with an ASCII letter, digit, or underscore. The rest may also contain a dot or hyphen. Component names are scoped to their type.
 
-Each source declares one or more components under `files`, `databases`, or `volumes`. The optional source-level `capture` supplies defaults to file trees and filesystem volumes:
+Each source declares one or more components under `files`, `databases`, or `volumes`. Optional source-level `retention` overrides any of the global `daily`, `weekly`, and `monthly` counts. Omitted tiers inherit their global values. See [Collection and local history](collection.md) for the retention rules.
+
+The optional source-level `capture` supplies defaults to file trees and filesystem volumes.
 
 | Capture backend | Settings |
 | --- | --- |

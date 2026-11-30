@@ -127,6 +127,7 @@ class Source:
     files: Mapping[str, FileTree]
     databases: Mapping[str, Database]
     volumes: Mapping[str, Volume]
+    retention: Retention | None = None
 
 
 @dataclass(frozen=True)
@@ -417,18 +418,28 @@ def _volume(node: _Node, capture: Capture) -> Volume:
     return Volume(engine, name, VolumeCreate(method, effective_capture, helper_image), target)
 
 
-def _source(node: _Node, spool: PurePosixPath) -> Source:
-    node.mapping("capture", "files", "databases", "volumes")
+def _retention(node: _Node, defaults: Retention) -> Retention:
+    node.mapping("daily", "weekly", "monthly")
+    return Retention(
+        node.get("daily", defaults.daily).integer(0),
+        node.get("weekly", defaults.weekly).integer(0),
+        node.get("monthly", defaults.monthly).integer(0),
+    )
+
+
+def _source(node: _Node, spool: PurePosixPath, defaults: Retention) -> Source:
+    fields = node.mapping("capture", "files", "databases", "volumes", "retention")
     capture = _capture_override(node, Capture("staging"))
     files = node.get("files", {}).named(lambda entry: _files(entry, capture, spool))
     databases = node.get("databases", {}).named(_database)
     volumes = node.get("volumes", {}).named(lambda entry: _volume(entry, capture))
     if not (files or databases or volumes):
         raise node.error("expected at least one file tree, database or volume")
-    return Source(capture, files, databases, volumes)
+    retention = _retention(node.get("retention"), defaults) if "retention" in fields else None
+    return Source(capture, files, databases, volumes, retention)
 
 
-def _host(path: Path, host_id: str) -> Host:
+def _host(path: Path, host_id: str, retention: Retention) -> Host:
     node = _document(path, f"host {host_id}")
     _version(node)
     node.mapping("version", "ssh_alias", "spool", "sources")
@@ -436,7 +447,7 @@ def _host(path: Path, host_id: str) -> Host:
     return Host(
         ssh_alias=node.get("ssh_alias").identifier(),
         spool=spool,
-        sources=node.get("sources").named(lambda source: _source(source, spool)),
+        sources=node.get("sources").named(lambda source: _source(source, spool, retention)),
     )
 
 
@@ -449,13 +460,7 @@ def load_config(path: Path) -> Config:
     storage.mapping("backend", "path")
     backend = storage.get("backend").choice("btrfs")
     local = Storage(backend, Path(storage.get("path").path(allow_root=False)))
-    retention = node.get("retention", {})
-    retention.mapping("daily", "weekly", "monthly")
-    policy = Retention(
-        retention.get("daily", 7).integer(0),
-        retention.get("weekly", 4).integer(0),
-        retention.get("monthly", 12).integer(0),
-    )
+    policy = _retention(node.get("retention", {}), Retention(7, 4, 12))
     host_paths = {}
     resolved_paths = set()
     for entry in node.get("host_files").items():
@@ -474,5 +479,5 @@ def load_config(path: Path) -> Config:
             raise entry.error("duplicate host configuration file")
         host_paths[host_id] = host_path
         resolved_paths.add(resolved)
-    hosts = {host_id: _host(host_paths[host_id], host_id) for host_id in sorted(host_paths)}
+    hosts = {host_id: _host(host_paths[host_id], host_id, policy) for host_id in sorted(host_paths)}
     return Config(version, local, policy, MappingProxyType(hosts))

@@ -32,7 +32,7 @@ def btrfs(*args: str | Path, pass_fds: tuple[int, ...]) -> str:
             pass_fds=pass_fds, env={**os.environ, "LC_ALL": "C"},
         )
     except FileNotFoundError:
-        raise CaptureError("btrfs executable is required for snapshot capture") from None
+        raise CaptureError("btrfs executable is required for this snapshot operation") from None
     except subprocess.CalledProcessError as exc:
         error = exc.stderr.strip() or f"exit status {exc.returncode}"
         raise CaptureError(f"btrfs {' '.join(map(str, args))} failed: {error}") from None
