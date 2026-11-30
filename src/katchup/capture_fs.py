@@ -8,6 +8,7 @@ import os
 import re
 import shutil
 import stat
+from collections.abc import Iterable
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
@@ -130,6 +131,15 @@ def check_private_overlap(
             same_fs = fsid is not None and fsid == _btrfs_id_at_mountpoint(point)
         if same_fs:
             raise CaptureError(f"selected paths overlap the private {label} at {path}")
+
+
+def check_private_paths(
+    selection: PathSelection, mounts: dict[PurePosixPath, Mount],
+    spool: PurePosixPath, scratch_roots: Iterable[PurePosixPath],
+) -> None:
+    check_private_overlap(selection, spool, mounts, "spool")
+    for scratch in scratch_roots:
+        check_private_overlap(selection, scratch, mounts, "snapshot scratch")
 
 
 def _metadata(src: int, dst: int, info: os.stat_result) -> None:

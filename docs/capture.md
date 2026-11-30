@@ -145,7 +145,7 @@ scheduled capture. Use `plan` without the flag for configuration-only planning.
 katchup --config /home/example/.config/katchup/config.yaml plan demo/site --check-volumes --output json
 ```
 
-- Podman `podman-export` runs native volume export and stores a checksummed
+- Podman `podman-export` runs local native volume export and stores a checksummed
   `podman-volume-tar-v1` artifact. For rootless Podman, run as the account that
   owns that Podman storage. The archive preserves numeric ownership as seen by
   Podman, including files owned by mapped IDs.
@@ -167,10 +167,13 @@ katchup --config /home/example/.config/katchup/config.yaml plan demo/site --chec
 Capture supports the local volume driver on Btrfs, ext2/3/4, XFS, and ZFS.
 Mount-altering driver options, plugin drivers, and bind-backed named volumes
 are unsupported. Configure bind mounts as file trees. The checked plan reports
-the runtime mountpoint, filesystem and ownership space. Docker inspects storage
-inside the mounted view, which works without direct access to the daemon's
-reported host path. File-tree capture requires regular files, directories and
-links.
+the runtime mountpoint, filesystem and ownership space. Docker requires a local
+Unix socket context and permission to stat the daemon's reported mountpoint.
+Katchup compares the helper's kernel boot ID and mounted directory identity
+with the source host before reading the view. The read-only helper reads the
+volume data. All methods reject overlap with the private spool or any configured
+snapshot scratch directory on the host. File-tree capture requires regular
+files, directories and links.
 
 The manifest records the saved format, engine, volume name, driver, storage
 filesystem, capture interval and ownership space with UID/GID maps. For
@@ -205,7 +208,9 @@ Use additional fields to report actual tool versions, selection boundaries,
 engine and runtime identity, and capture timestamps as applicable. Use
 `katchup.capture.utc_now()` for UTC intervals. The workflow rejects undeclared
 output and inventories and syncs all returned payloads before publication.
-Complete subprocesses and remove temporary files or mounts before returning.
+Pass `work.lock_fd` to subprocesses writing payloads so a surviving process
+keeps the source lock until it exits. Complete subprocesses and remove
+temporary files or mounts before returning.
 Raise `CaptureError` with a sanitized diagnostic on component failure.
 Keep credential paths and contents out of diagnostics and manifest fields.
 

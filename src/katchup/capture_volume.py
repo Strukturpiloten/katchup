@@ -19,7 +19,7 @@ from katchup.capture_fs import (
     TreeCopy,
     btrfs_filesystem_id,
     can_preserve_owner,
-    check_private_overlap,
+    check_private_paths,
     mount_id,
     mounted_at,
     open_directory,
@@ -44,8 +44,13 @@ _TAR_METADATA = ("--numeric-owner", "--acls", "--xattrs", "--xattrs-include=*", 
 _DOCKER_MOUNT_CHECK = (
     "awk -v prefix=/volume/ 'index($5, prefix) == 1 { exit 1 }' /proc/self/mountinfo; "
 )
+_BOOT_ID = Path("/proc/sys/kernel/random/boot_id")
+_DOCKER_ID_CHECK = (
+    'set -eu; test "$(cat /proc/sys/kernel/random/boot_id)" = "$1"; '
+    'test "$(stat -c %d:%i /volume)" = "$2"; shift 2; ' + _DOCKER_MOUNT_CHECK
+)
 _DOCKER_PROBE = (
-    "set -eu; " + _DOCKER_MOUNT_CHECK + "tar --version | head -1; stat -f -c %T /volume; "
+    "tar --version | head -1; stat -f -c %T /volume; "
     "test -r /volume && test -x /volume; " + _MAPS
 )
 _DOCKER_WALK = (
@@ -67,15 +72,19 @@ class _VolumeStorage:
 def _run(
     command: tuple[str, ...], operation: str, *,
     output: BinaryIO | None = None, archive: BinaryIO | None = None, strict: bool = False,
+    pass_fds: tuple[int, ...] = (),
 ) -> str:
     # Runtime stderr can contain driver configuration or sensitive paths.
     env = {**os.environ, "LC_ALL": "C"}
     env.pop("TAR_OPTIONS", None)
+    if command[:2] == ("docker", "--host"):
+        env.pop("DOCKER_CONTEXT", None)
+        env.pop("DOCKER_HOST", None)
     try:
         result = subprocess.run(
             command, stdin=archive if archive is not None else subprocess.DEVNULL,
             stdout=output if output is not None else subprocess.PIPE,
-            stderr=subprocess.PIPE, env=env,
+            stderr=subprocess.PIPE, env=env, pass_fds=pass_fds,
         )
     except FileNotFoundError:
         raise CaptureError(f"{command[0]} is required for {operation}") from None
@@ -87,11 +96,27 @@ def _run(
 
 
 def _engine(volume: Volume) -> tuple[str, ...]:
-    return ("podman", "--remote=false") if volume.engine == "podman" else ("docker",)
+    if volume.engine == "podman":
+        # Podman registers --syslog only for its local CLI.
+        return ("podman", "--remote=false", "--syslog=false")
+    if os.environ.get("DOCKER_HOST") and os.environ.get("DOCKER_CONTEXT"):
+        raise CaptureError("configure either DOCKER_HOST or DOCKER_CONTEXT for Docker capture")
+    endpoint = _run(
+        ("docker", "context", "inspect", "--format", "{{.Endpoints.docker.Host}}"),
+        "Docker context inspection",
+    )
+    try:
+        if not endpoint.startswith("unix://") or not stat.S_ISSOCK(
+            os.stat(source_path(endpoint.removeprefix("unix://"))).st_mode
+        ):
+            raise ValueError
+    except (ValueError, OSError):
+        raise CaptureError("Docker volume capture requires a local Unix socket context") from None
+    return ("docker", "--host", endpoint)
 
 
-def _inspect(volume: Volume) -> _VolumeStorage:
-    data = _run((*_engine(volume), "volume", "inspect", "--", volume.name),
+def _inspect(volume: Volume, engine: tuple[str, ...]) -> _VolumeStorage:
+    data = _run((*engine, "volume", "inspect", "--", volume.name),
                 f"{volume.engine} volume inspection for {volume.name}")
     try:
         entries = json.loads(data)
@@ -131,30 +156,43 @@ def _id_maps(value: str) -> dict:
     return {"uid_map": uid, "gid_map": gid}
 
 
-def _podman_ids() -> dict:
+def _podman_ids(engine: tuple[str, ...]) -> dict:
     if os.geteuid() == 0:
         value = Path("/proc/self/uid_map").read_text() + "\n" + Path("/proc/self/gid_map").read_text()
     else:
-        value = _run(("podman", "--remote=false", "unshare", "sh", "-c", _MAPS),
+        value = _run((*engine, "unshare", "sh", "-c", _MAPS),
                      "Podman rootless ownership discovery")
     return _id_maps(value)
 
 
-def _docker(volume: Volume) -> tuple[str, ...]:
+def _docker(
+    volume: Volume, engine: tuple[str, ...], script: str, identity: tuple[str, str],
+) -> tuple[str, ...]:
     return (
-        "docker", "run", "--rm", "--pull=never", "--network=none", "--read-only",
+        *engine, "run", "--rm", "--pull=never", "--network=none", "--read-only",
         "--user=0:0", "--userns=host", "--cap-drop=ALL", "--cap-add=DAC_OVERRIDE",
         "--security-opt=no-new-privileges", "--env=TAR_OPTIONS=", "--env=LC_ALL=C",
         "--mount", f"type=volume,src={volume.name},dst=/volume,readonly,volume-nocopy",
         "--entrypoint", "/bin/sh", volume.create.helper_image or DEFAULT_DOCKER_HELPER_IMAGE,
+        "-c", _DOCKER_ID_CHECK + script, "volume", *identity,
     )
 
 
-def _docker_probe(volume: Volume, *, planning: bool) -> tuple[str, dict, dict[str, str]]:
-    command = _docker(volume)
+def _docker_identity(path: PurePosixPath) -> tuple[str, str]:
+    try:
+        with open_directory(path) as fd:
+            info = os.fstat(fd)
+    except OSError as exc:
+        raise CaptureError(f"cannot verify Docker mountpoint on the source host at {path}: {exc.strerror}") from None
+    return (_BOOT_ID.read_text().strip(), f"{info.st_dev}:{info.st_ino}")
+
+
+def _docker_probe(
+    volume: Volume, engine: tuple[str, ...], identity: tuple[str, str], *, planning: bool,
+) -> tuple[str, dict, dict[str, str]]:
     report = _run(
-        (*command, "-c", _DOCKER_PROBE),
-        "Docker mounted view probe (check volume access and the locally installed helper image)",
+        _docker(volume, engine, _DOCKER_PROBE, identity),
+        "Docker mounted view identity and access check (local storage and helper image required)",
     )
     lines = report.split("\n", 2)
     if len(lines) != 3 or "GNU tar" not in lines[0]:
@@ -164,7 +202,9 @@ def _docker_probe(volume: Volume, *, planning: bool) -> tuple[str, dict, dict[st
         raise CaptureError("Docker filesystem capture requires GNU tar on the source host")
     _check_filesystem(lines[1])
     if planning:
-        owners = _run((*command, "-c", _DOCKER_WALK), "Docker mounted view accessibility check")
+        owners = _run(
+            _docker(volume, engine, _DOCKER_WALK, identity), "Docker mounted view accessibility check",
+        )
         for row in owners.splitlines():
             uid, sep, gid = row.partition(" ")
             if not sep or not uid.isdecimal() or not gid.isdecimal():
@@ -181,7 +221,7 @@ def _check_filesystem(kind: str) -> None:
 
 def _podman_tree(
     volume: Volume, path: PurePosixPath, *,
-    spool: PurePosixPath | None = None, scratch_roots: tuple[PurePosixPath, ...] = (),
+    plan_spool: PurePosixPath | None = None,
 ) -> str:
     policy = volume.create.capture
     assert policy is not None
@@ -204,13 +244,10 @@ def _podman_tree(
                 if (boundary_info.st_ino != 256 or info.st_dev != boundary_info.st_dev
                         or mount_id(fd) != mount_id(boundary)):
                     raise CaptureError("volume mountpoint crosses the configured Btrfs subvolume boundary")
-                if spool is not None:
-                    _check_snapshot_destination(boundary, policy.scratch, spool)
-        if spool is not None:
+                if plan_spool is not None:
+                    _check_snapshot_destination(boundary, policy.scratch, plan_spool)
+        if plan_spool is not None:
             selection = resolve_selection(path)
-            check_private_overlap(selection, spool, mounts, "spool")
-            for scratch in scratch_roots:
-                check_private_overlap(selection, scratch, mounts, "snapshot scratch")
             copier = TreeCopy(selection, mounts, check_owners=True)
             copier.visit(path, fd, ".", None, CopyBoundary(
                 point, mount_id(fd), info.st_dev if policy.backend == "btrfs" else None,
@@ -238,10 +275,10 @@ def _check_snapshot_destination(
 
 
 def _probe(
-    volume: Volume, storage: _VolumeStorage, *, spool: PurePosixPath | None = None,
-    scratch_roots: tuple[PurePosixPath, ...] = (),
+    volume: Volume, engine: tuple[str, ...], storage: _VolumeStorage, *,
+    plan_spool: PurePosixPath | None = None, docker_identity: tuple[str, str] | None = None,
 ) -> tuple[dict, dict[str, str]]:
-    version = _run((*_engine(volume), "--version"), f"{volume.engine} version check")
+    version = _run((*engine, "--version"), f"{volume.engine} version check")
     if volume.engine == "docker" and not version.startswith("Docker version "):
         raise CaptureError("Docker filesystem capture requires the Docker CLI")
     tools = {volume.engine: version}
@@ -250,29 +287,35 @@ def _probe(
         policy = volume.create.capture
         if volume.create.method != "filesystem" or policy is None or policy.backend != "staging":
             raise CaptureError("Docker filesystem capture requires the staging backend")
-        fs, maps, tar_versions = _docker_probe(volume, planning=spool is not None)
+        assert docker_identity is not None
+        fs, maps, tar_versions = _docker_probe(
+            volume, engine, docker_identity, planning=plan_spool is not None,
+        )
         tools.update(tar_versions)
         id_space = "docker-helper"
     else:
-        maps = _podman_ids()
+        maps = _podman_ids(engine)
         if volume.create.method == "podman-export":
             mounts = read_mounts()
             fs = mounts[mounted_at(path, mounts)].kind
             _check_filesystem(fs)
             if any(point != path and point.is_relative_to(path) for point in mounts):
                 raise CaptureError("Podman native export volume contains a nested mount")
+            with open_directory(path.parent) as parent:
+                if not stat.S_ISDIR(os.stat(path.name, dir_fd=parent, follow_symlinks=False).st_mode):
+                    raise CaptureError("Podman volume mountpoint must be a directory without symlinks")
             if os.geteuid() == 0:
                 with open_directory(path):
                     pass
             else:
                 _run(
-                    (*_engine(volume), "unshare", "sh", "-c",
+                    (*engine, "unshare", "sh", "-c",
                      'test -d "$1" && test -r "$1" && test -x "$1"', "probe", str(path)),
                     "Podman native export storage access check",
                 )
             id_space = "podman-user-namespace"
         else:
-            fs = _podman_tree(volume, path, spool=spool, scratch_roots=scratch_roots)
+            fs = _podman_tree(volume, path, plan_spool=plan_spool)
             id_space = "host"
     details = {
         "engine": volume.engine, "volume": volume.name, "driver": storage.driver,
@@ -287,7 +330,11 @@ def inspect_volume(
 ) -> dict:
     """Resolve and validate a volume on the source machine without copying it."""
     try:
-        details, _ = _probe(volume, _inspect(volume), spool=spool, scratch_roots=scratch_roots)
+        engine = _engine(volume)
+        storage = _inspect(volume, engine)
+        check_private_paths(resolve_selection(storage.mountpoint), read_mounts(), spool, scratch_roots)
+        identity = _docker_identity(storage.mountpoint) if volume.engine == "docker" else None
+        details, _ = _probe(volume, engine, storage, plan_spool=spool, docker_identity=identity)
     except PermissionError:
         raise CaptureError("capture account cannot access volume storage or preserve its ownership") from None
     return details
@@ -344,25 +391,30 @@ def _validate_tar(archive: BinaryIO, *, tree: bool = False) -> None:
 
 
 def capture_volume(work: ComponentWork, volume: Volume) -> ComponentResult:
-    storage = _inspect(volume)
-    details, tools = _probe(volume, storage)
+    engine = _engine(volume)
+    storage = _inspect(volume, engine)
+    selection = resolve_selection(storage.mountpoint)
+    work.check_private_paths(selection)
+    identity = _docker_identity(storage.mountpoint) if volume.engine == "docker" else None
+    details, tools = _probe(volume, engine, storage, docker_identity=identity)
     details.update(consistency="live", warning=volume_warning(volume))
     started = utc_now()
     if volume.create.method == "podman-export":
         path = work.directory / "volume.tar"
         fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o600)
         with os.fdopen(fd, "w+b") as archive:
-            _run((*_engine(volume), "volume", "export", "--", volume.name),
-                 "Podman native volume export", output=archive)
+            _run((*engine, "volume", "export", "--", volume.name),
+                 "Podman native volume export", output=archive, pass_fds=(work.lock_fd,))
             _validate_tar(archive)
         result = ComponentResult("podman-volume-tar-v1", (Payload(path.name, "file"),))
     elif volume.engine == "docker":
+        assert identity is not None
         with TemporaryFile(dir=work.directory) as archive:
             _run(
-                (*_docker(volume), "-c", 'set -eu; ' + _DOCKER_MOUNT_CHECK + 'exec tar "$@"',
-                 "capture", "--create", "--file=-", "--one-file-system", "--warning=xdev",
+                (*_docker(volume, engine, 'exec tar "$@"', identity),
+                 "--create", "--file=-", "--one-file-system", "--warning=xdev",
                  *_TAR_METADATA, "--directory=/volume", "."),
-                "Docker mounted volume read", output=archive, strict=True,
+                "Docker mounted volume read", output=archive, strict=True, pass_fds=(work.lock_fd,),
             )
             _validate_tar(archive, tree=True)
             target = work.directory / "tree"
@@ -371,6 +423,7 @@ def capture_volume(work: ComponentWork, volume: Volume) -> ComponentResult:
                 ("tar", "--extract", "--file=-", "--same-owner", "--same-permissions",
                  *_TAR_METADATA, f"--directory={target}"),
                 "Docker mounted volume tree extraction", archive=archive, strict=True,
+                pass_fds=(work.lock_fd,),
             )
         details.update(backend="staging", subvolume=None, volume_root=".")
         result = ComponentResult(
@@ -381,7 +434,7 @@ def capture_volume(work: ComponentWork, volume: Volume) -> ComponentResult:
         policy = volume.create.capture
         assert policy is not None
         try:
-            result = work.capture_tree(resolve_selection(storage.mountpoint), policy)
+            result = work.capture_tree(selection, policy)
         except PermissionError:
             raise CaptureError(
                 "capture account cannot read the volume tree or preserve its metadata; "
@@ -390,7 +443,7 @@ def capture_volume(work: ComponentWork, volume: Volume) -> ComponentResult:
         if policy.backend == "btrfs":
             details["consistency"] = "snapshot"
         details["volume_root"] = storage.mountpoint.relative_to("/").as_posix()
-    if _inspect(volume) != storage:
+    if _inspect(volume, engine) != storage:
         raise CaptureError("volume identity changed during capture")
     return replace(
         result, details={**result.details, **details}, tools={**result.tools, **tools},

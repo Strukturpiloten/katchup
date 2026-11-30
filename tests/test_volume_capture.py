@@ -1,17 +1,20 @@
 import hashlib
 import json
 import os
+import socket
 import stat
+import subprocess
 import sys
 import tarfile
 import textwrap
 from pathlib import Path
+from time import monotonic, sleep
 
 import pytest
 
 from katchup.manifest import verify_artifact
 
-from test_capture import SELECTOR, configure, execute
+from test_capture import CLI, SELECTOR, configure, execute
 
 
 @pytest.fixture
@@ -28,7 +31,7 @@ def runtime(tmp_path, monkeypatch):
     tools.mkdir()
     trace = tmp_path / "commands"
     stub = textwrap.dedent(r"""
-        import json, os, pathlib, subprocess, sys
+        import json, os, pathlib, subprocess, sys, time
 
         path = pathlib.Path(os.environ["FIXTURE_VOLUME"])
         name = pathlib.Path(sys.argv[0]).name
@@ -36,14 +39,22 @@ def runtime(tmp_path, monkeypatch):
         with open(os.environ["FIXTURE_TRACE"], "a") as log:
             print(json.dumps([name, *command]), file=log)
         if name == "podman":
-            assert command.pop(0) == "--remote=false"
+            assert command[:2] == ["--remote=false", "--syslog=false"]
+            del command[:2]
+        elif command[:2] == ["context", "inspect"]:
+            print(os.environ["FIXTURE_DOCKER_HOST"])
+            sys.exit(0)
+        else:
+            assert command[:2] == ["--host", os.environ["FIXTURE_DOCKER_HOST"]]
+            assert "DOCKER_HOST" not in os.environ and "DOCKER_CONTEXT" not in os.environ
+            del command[:2]
         if command == ["--version"]:
             print("Docker version 28.0" if name == "docker" else "podman version 6.2")
         elif command == ["volume", "inspect", "--", "synthetic-volume"]:
             print(json.dumps([{
                 "Name": "synthetic-volume", "CreatedAt": "2026-01-01T00:00:00Z",
                 "Driver": os.environ.get("FIXTURE_DRIVER", "local"),
-                "Mountpoint": str(path) if name == "podman" else "/unavailable/daemon/_data",
+                "Mountpoint": os.environ.get("FIXTURE_INSPECTED_PATH", str(path)),
                 "Options": json.loads(os.environ.get("FIXTURE_OPTIONS", "null")),
                 "Scope": "local"
             }]))
@@ -54,6 +65,15 @@ def runtime(tmp_path, monkeypatch):
                 sys.exit(subprocess.call(command[1:]))
         elif command == ["volume", "export", "--", "synthetic-volume"]:
             mode = os.environ.get("FIXTURE_EXPORT")
+            if mode == "hold":
+                marker = pathlib.Path(os.environ["FIXTURE_TRACE"] + ".writing")
+                marker.touch()
+                for _ in range(400):
+                    if marker.with_suffix(".release").exists():
+                        break
+                    time.sleep(0.025)
+                else:
+                    sys.exit(23)
             if mode == "short":
                 sys.stdout.buffer.write(bytes(512))
             else:
@@ -80,7 +100,20 @@ def runtime(tmp_path, monkeypatch):
     monkeypatch.setenv("PATH", f"{tools}:{os.environ['PATH']}")
     monkeypatch.setenv("FIXTURE_VOLUME", str(volume))
     monkeypatch.setenv("FIXTURE_TRACE", str(trace))
-    return volume, trace
+    monkeypatch.delenv("DOCKER_HOST", raising=False)
+    monkeypatch.delenv("DOCKER_CONTEXT", raising=False)
+    with socket.socket(socket.AF_UNIX) as daemon:
+        # An abstract socket cannot represent a Docker CLI filesystem endpoint.
+        # Keep the fixture path short enough for Linux sockaddr_un.
+        previous = os.open(".", os.O_RDONLY)
+        try:
+            os.chdir(tmp_path)
+            daemon.bind("daemon.sock")
+        finally:
+            os.fchdir(previous)
+            os.close(previous)
+        monkeypatch.setenv("FIXTURE_DOCKER_HOST", f"unix://{tmp_path / 'daemon.sock'}")
+        yield volume, trace
 
 
 def _config(root, engine, method, **create):
@@ -158,7 +191,7 @@ def test_staged_volume_tree_preserves_contents_links_and_metadata(tmp_path, runt
     assert os.readlink(tree / "symlink") == "../../synthetic-outside"
     if engine == "docker":
         commands = [json.loads(line) for line in runtime[1].read_text().splitlines()]
-        helpers = [args for args in commands if args[:2] == ["docker", "run"]]
+        helpers = [args for args in commands if args[0] == "docker" and args[3:4] == ["run"]]
         assert helpers
         for args in helpers:
             assert "--pull=never" in args and "--network=none" in args and "--read-only" in args
@@ -200,6 +233,95 @@ def test_docker_unsupported_file_type_cannot_be_published(tmp_path, runtime):
     capture = execute(config, "capture", SELECTOR, check=False)
     assert capture.returncode == 1 and "unsupported tar stream" in " ".join(capture.stderr.split())
     assert execute(config, "capture-spool", "list", SELECTOR, "--output", "json")["runs"] == []
+
+
+@pytest.mark.parametrize(
+    ("engine", "method"), [("podman", "podman-export"), ("docker", "filesystem")],
+)
+@pytest.mark.parametrize("protected", ["spool", "snapshot scratch"])
+def test_archives_reject_private_paths_before_starting(
+    tmp_path, runtime, engine, method, protected,
+):
+    root, trace = runtime
+    config = _config(tmp_path, engine, method)
+    host = tmp_path / "demo.yaml"
+    document = json.loads(host.read_text())
+    if protected == "spool":
+        document["spool"] = str(root / "spool")
+    else:
+        document["sources"]["other"] = {"files": {"tree": {
+            "path": str(tmp_path / "other"),
+            "create": {"capture": {
+                "backend": "btrfs",
+                "subvolume": str(tmp_path / "other"),
+                "scratch": str(root / "scratch"),
+            }},
+        }}}
+    host.write_text(json.dumps(document))
+    for args in (("plan", SELECTOR, "--check-volumes"), ("capture", SELECTOR)):
+        failed = execute(config, *args, check=False)
+        assert failed.returncode == 1
+        assert f"overlap the private {protected}" in " ".join(failed.stderr.split())
+    commands = [json.loads(line) for line in trace.read_text().splitlines()]
+    assert not any("export" in args or "run" in args for args in commands)
+
+
+def test_docker_rejects_remote_context_before_inspecting_volume(tmp_path, runtime, monkeypatch):
+    monkeypatch.setenv("FIXTURE_DOCKER_HOST", "ssh://synthetic.invalid")
+    config = _config(tmp_path, "docker", "filesystem")
+    for args in (("plan", SELECTOR, "--check-volumes"), ("capture", SELECTOR)):
+        failed = execute(config, *args, check=False)
+        assert failed.returncode == 1
+        assert "requires a local Unix socket" in " ".join(failed.stderr.split())
+    commands = [json.loads(line) for line in runtime[1].read_text().splitlines()]
+    assert all(args[:3] == ["docker", "context", "inspect"] for args in commands)
+
+
+def test_docker_refuses_view_with_a_different_mountpoint(tmp_path, runtime, monkeypatch):
+    other = tmp_path / "other-volume"
+    other.mkdir()
+    monkeypatch.setenv("FIXTURE_INSPECTED_PATH", str(other))
+    config = _config(tmp_path, "docker", "filesystem")
+    for args in (("plan", SELECTOR, "--check-volumes"), ("capture", SELECTOR)):
+        failed = execute(config, *args, check=False)
+        assert failed.returncode == 1
+        assert "mounted view identity and access check" in " ".join(failed.stderr.split())
+    commands = [json.loads(line) for line in runtime[1].read_text().splitlines()]
+    assert not any("--create" in args for args in commands)
+
+
+def test_podman_export_keeps_source_locked_after_parent_is_killed(tmp_path, runtime, monkeypatch):
+    monkeypatch.setenv("FIXTURE_EXPORT", "hold")
+    config = _config(tmp_path, "podman", "podman-export")
+    writing = runtime[1].with_suffix(".writing")
+    release = writing.with_suffix(".release")
+    parent = subprocess.Popen([CLI, "--config", config, "capture", SELECTOR])
+    try:
+        until = monotonic() + 5
+        while not writing.exists() and parent.poll() is None and monotonic() < until:
+            sleep(.025)
+        assert writing.exists()
+        parent.kill()
+        assert parent.wait(timeout=5) < 0
+        monkeypatch.delenv("FIXTURE_EXPORT")
+        blocked = execute(config, "capture", SELECTOR, check=False)
+        assert blocked.returncode == 1 and "already running" in " ".join(blocked.stderr.split())
+        partial, = (tmp_path / "spool" / SELECTOR / "partial").iterdir()
+        assert (partial / "components/volumes/documents/volume.tar").is_file()
+    finally:
+        release.touch()
+        if parent.poll() is None:
+            parent.kill()
+            parent.wait(timeout=5)
+    until = monotonic() + 5
+    while monotonic() < until:
+        retry = execute(config, "capture", SELECTOR, "--output", "json", check=False)
+        if retry.returncode == 0:
+            break
+        assert "already running" in " ".join(retry.stderr.split())
+        sleep(.025)
+    assert retry.returncode == 0
+    assert json.loads(retry.stdout)["recovered_partial"] == 1
 
 
 @pytest.mark.parametrize("engine", ["podman", "docker"])
