@@ -121,11 +121,11 @@ raise SystemExit({exit_code})
 class TestNativeDatabaseCapture:
     @staticmethod
     @contextmanager
-    def server(image, environment, port):
+    def server(image, environment, port, data_directory):
         name = f"katchup-db-test-{uuid4().hex}"
         command(
             "podman", "run", "--pull=never", "--rm", "--detach", "--name", name,
-            "--publish", f"127.0.0.1::{port}",
+            "--publish", f"127.0.0.1::{port}", "--tmpfs", data_directory,
             *(arg for key, value in environment.items() for arg in ("--env", f"{key}={value}")),
             image,
         )
@@ -141,12 +141,13 @@ class TestNativeDatabaseCapture:
 
     @staticmethod
     def wait_ready(connect):
-        deadline = monotonic() + 30
+        deadline = monotonic() + 60
         while monotonic() < deadline:
-            if connect().returncode == 0:
+            result = connect()
+            if result.returncode == 0:
                 return
             sleep(0.25)
-        pytest.fail("disposable database did not accept its fixture credentials")
+        pytest.fail(f"disposable database did not become ready: {result.stderr.decode()}")
 
     def write_secret(self, container, data):
         self.exec(container, "sh", "-c", 'umask 077; cat > "$1"', "sh", CONTAINER_SECRET, payload=data)
@@ -162,7 +163,7 @@ class TestNativeDatabaseCapture:
             pytest.skip("requires the host mariadb-dump client")
         with self.server("docker.io/library/mariadb:11.8", {
             "MARIADB_ROOT_PASSWORD": PASSWORD, "MARIADB_DATABASE": DATABASE,
-        }, "3306") as container:
+        }, "3306", "/var/lib/mysql") as container:
             data = f"[client]\npassword={PASSWORD}\n".encode()
             self.write_secret(container, data)
             client = ("mariadb", f"--defaults-file={CONTAINER_SECRET}", "--host=127.0.0.1", "--user=root")
@@ -200,7 +201,7 @@ CREATE DATABASE restored_fixture;
             pytest.skip("requires host PostgreSQL tools compatible with the test image")
         with self.server("docker.io/library/postgres:18", {
             "POSTGRES_PASSWORD": PASSWORD, "POSTGRES_DB": DATABASE,
-        }, "5432") as container:
+        }, "5432", "/var/lib/postgresql") as container:
             self.write_secret(container, f"127.0.0.1:*:*:postgres:{PASSWORD}\n".encode())
             psql = (
                 "env", f"PGPASSFILE={CONTAINER_SECRET}", "psql",
