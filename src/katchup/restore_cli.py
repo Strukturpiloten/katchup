@@ -1,6 +1,8 @@
 """Plan or explicitly apply restores of one retained run."""
 
+import os
 from collections.abc import Callable
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Annotated
 
@@ -13,15 +15,33 @@ from katchup.config import ConfigError, Source, load_config
 from katchup.manifest import Component
 from katchup.rendering import OutputFormat
 from katchup.restore_db import DatabaseRestore
-from katchup.restore_tree import TreeRestore, saved_selection
+from katchup.restore_tree import Entry, TreeRestore, saved_selection
 from katchup.restore_volume import VolumeRestore
 from katchup.run_verification import verify_run
+from katchup.selection import PathSelection, resolve_selection
 from katchup.storage import BtrfsStorage, RetainedRun
+
+
+@dataclass
+class _TreeTarget:
+    selection: PathSelection
+    entries: dict[Path, Entry] = field(default_factory=dict)
+
+    def blocks(self, root: Path) -> bool:
+        return self.selection.contains(root) or any(
+            parent in self.entries and self.entries[parent].type != "directory" for parent in root.parents
+        )
+
+    def overlaps(self, other: "_TreeTarget") -> bool:
+        return any(self.blocks(root) for root in other.selection.roots) or any(
+            other.blocks(root) for root in self.selection.roots
+        )
 
 
 def _step(
     run: RetainedRun, component: Component, source: Source, private: Path,
-) -> tuple[dict, Callable[[], None], tuple[Path, ...]]:
+    created_dirs: dict[Path, os.stat_result],
+) -> tuple[dict, Callable[[], None], _TreeTarget | None]:
     kind, name = component["kind"], component["name"]
     if not isinstance(component.get("details"), dict):
         raise CaptureError("invalid component details in the saved manifest")
@@ -38,12 +58,12 @@ def _step(
         step = TreeRestore(run.path, artifacts[0], saved_selection(component["selection"]),
                            target, mode, private)
         report = {"destination": {"path": str(target)}, "mode": mode, **step.report()}
-        return report, step.apply, step.destination.selection.roots
+        return report, lambda: step.apply(created_dirs), _TreeTarget(step.destination.selection, step.entries)
     if kind == "volumes":
         step = VolumeRestore(run.path, component, configured, private)
-        return step.report(), step.apply, (step.target,)
+        return step.report(), lambda: step.apply(created_dirs), _TreeTarget(resolve_selection(step.target))
     step = DatabaseRestore(run.path, component, configured)
-    return step.report(), step.apply, ()
+    return step.report(), step.apply, None
 
 
 def _restore_run(
@@ -61,7 +81,8 @@ def _restore_run(
 
     results = []
     actions = []
-    roots: list[Path] = []
+    destinations: list[_TreeTarget] = []
+    created_dirs: dict[Path, os.stat_result] = {}
     database_targets = set()
     for identifier, component in components.items():
         if selected and identifier not in selected:
@@ -69,12 +90,12 @@ def _restore_run(
         row = {"component": identifier, "format": component["format"], "status": "planned"}
         results.append(row)
         try:
-            report, action, paths = _step(run, component, source, private)
+            report, action, target_tree = _step(run, component, source, private, created_dirs)
             row.update(report)
-            if any(path.is_relative_to(other) or other.is_relative_to(path)
-                   for path in paths for other in roots):
-                raise CaptureError("filesystem destination overlaps another selected component")
-            roots.extend(paths)
+            if target_tree is not None:
+                if any(target_tree.overlaps(other) for other in destinations):
+                    raise CaptureError("filesystem destination overlaps another selected component")
+                destinations.append(target_tree)
             if component["kind"] == "databases":
                 target = report["destination"]
                 key = tuple(target[field] for field in ("engine", "container", "host", "port", "database"))
@@ -113,6 +134,8 @@ def _render(report: dict) -> Text:
         lines.append(f"{result['component']} [{result['status']}] ({result['format']})")
         if "mode" in result:
             lines.append(f"  Mode {result['mode']}")
+        if "object_metadata" in result:
+            lines.append(f"  {result['object_metadata']}")
         for key, value in result.get("destination", {}).items():
             if value is not None:
                 lines.append(f"  {key} {value}")

@@ -107,6 +107,8 @@ class DatabaseRestore:
             "deletions": [{"action": "drop and recreate database", "database": database}]
             if self.mode == "replace" else [],
         }
+        if self.postgres:
+            result["object_metadata"] = "Preserve saved PostgreSQL object ownership and grants."
         if self.globals:
             result["manual_artifacts"] = [str(self.globals)]
         return result
@@ -197,8 +199,7 @@ class DatabaseRestore:
                 name = _quote(database, '"')
                 self._psql("template1", f"DROP DATABASE {name}")
                 self._psql("template1", f"CREATE DATABASE {name} TEMPLATE template0")
-            self._run("pg_restore", *self._postgres(database), "--single-transaction",
-                      "--no-owner", "--no-privileges", archive=archive)
+            self._run("pg_restore", *self._postgres(database), "--single-transaction", archive=archive)
 
     def _apply_mariadb(self) -> None:
         database = self.endpoint.database

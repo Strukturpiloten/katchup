@@ -22,6 +22,7 @@ sources:
             path: /run/example-capture/pgpass
         restore:
           database: example_records_recovered
+          host: /run/example-restore/postgresql
           user: example_import
           credentials:
             scope: host

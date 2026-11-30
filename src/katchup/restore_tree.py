@@ -50,18 +50,41 @@ def saved_selection(value: dict | None) -> PathSelection:
 
 
 def safe_link(
-    path: Path, target: str, entries: dict[Path, str], parents: set[Path] | None = None,
+    path: Path, links: dict[Path, str], entries: dict[Path, str], parents: set[Path] | None = None,
 ) -> None:
-    """Require a relative link with a fully known directory path and final target."""
-    if not target or PurePosixPath(target).is_absolute():
-        raise CaptureError(f"unsafe symbolic link at {path}")
-    current = path.parent
-    for part in PurePosixPath(target).parts:
-        if entries.get(current) != "directory" and (parents is None or current not in parents):
-            raise CaptureError(f"symbolic link traverses an unverified directory at {path}")
-        current = current.parent if part == ".." else current / part
-    if entries.get(current) not in {"directory", "file", "hardlink"}:
-        raise CaptureError(f"symbolic link points outside the restored entries at {path}")
+    """Resolve saved relative links against only the saved entries."""
+    remaining = 40  # Linux's traversal limit for a single lookup.
+
+    def resolve(link: Path, active: set[Path]) -> Path:
+        nonlocal remaining
+        if link in active:
+            raise CaptureError(f"symbolic link cycle at {path}")
+        if not remaining:
+            raise CaptureError(f"too many symbolic links at {path}")
+        remaining -= 1
+        target = links[link]
+        if not target or PurePosixPath(target).is_absolute():
+            raise CaptureError(f"unsafe symbolic link at {link}")
+        active.add(link)
+        current = link.parent
+        parts = PurePosixPath(target).parts
+        if target.endswith("/"):
+            parts = (*parts, ".")
+        for part in parts:
+            if entries.get(current) != "directory" and (parents is None or current not in parents):
+                raise CaptureError(f"symbolic link traverses an unverified directory at {path}")
+            if part == "..":
+                current = current.parent
+            elif part != ".":
+                current /= part
+            if entries.get(current) == "symlink":
+                current = resolve(current, active)
+        active.remove(link)
+        if entries.get(current) not in {"directory", "file", "hardlink"}:
+            raise CaptureError(f"symbolic link points outside the restored entries at {path}")
+        return current
+
+    resolve(path, set())
 
 
 def _overlaps_exclusion(path: Path, selection: PathSelection) -> bool:
@@ -93,6 +116,7 @@ class Destination:
     def __init__(self, selection: PathSelection, private: Path):
         self.selection = selection
         self.mounts = read_mounts()
+        self.created_dirs: dict[Path, os.stat_result] = {}
         check_private_overlap(selection, private, self.mounts, "collector storage")
         for root in selection.roots:
             if root == ROOT:
@@ -105,6 +129,9 @@ class Destination:
     def directory(self, path: Path) -> Iterator[int]:
         with open_directory(path) as fd:
             self.check_mount(fd, path)
+            created = self.created_dirs.get(path)
+            if created is not None and inode(os.fstat(fd)) != inode(created):
+                raise CaptureError(f"restore destination changed at {path}")
             yield fd
 
     def check_mount(self, fd: int, path: Path) -> None:
@@ -130,7 +157,7 @@ class Destination:
             info = os.fstat(fd)
             if path in self.mounts and not stat.S_ISDIR(info.st_mode):
                 raise CaptureError(f"restore target has a file mount at {path}")
-            if (path not in self.mounts and stat.S_ISDIR(info.st_mode)
+            if (path not in self.selection.roots and path not in self.mounts and stat.S_ISDIR(info.st_mode)
                     and info.st_dev != os.fstat(parent).st_dev):
                 raise CaptureError(f"restore target crosses a filesystem boundary at {path}")
             return info
@@ -202,10 +229,13 @@ class TreeRestore:
             self.entries[path] = Entry(tree / row["path"], kind, preserve, link)
 
         types = {path: entry.type for path, entry in self.entries.items()}
-        parents = {parent for path in types for parent in path.parents if parent not in types}
-        for path, entry in self.entries.items():
-            if entry.type == "symlink":
-                safe_link(path, entry.target, types, parents)
+        links = {path: entry.target for path, entry in self.entries.items() if entry.type == "symlink"}
+        if links:
+            common = Path(os.path.commonpath(selection.roots))
+            parents = {parent for path in types for parent in path.parents
+                       if parent not in types and parent.is_relative_to(common)}
+            for path in links:
+                safe_link(path, links, types, parents)
         self.changes: dict[Path, Change] = {}
         for path, entry in self.entries.items():
             info = self.destination.inspect(path)
@@ -256,7 +286,8 @@ class TreeRestore:
             "deletions": [change.report("delete") for change in self.deletions],
         }
 
-    def apply(self) -> None:
+    def apply(self, created_dirs: dict[Path, os.stat_result]) -> None:
+        self.destination.created_dirs = created_dirs
         dirs = sorted(
             (path for path in self.changes if path not in self.entries
              or self.entries[path].type == "directory"), key=lambda path: (len(path.parts), path),
@@ -264,10 +295,16 @@ class TreeRestore:
         for path in dirs:
             change = self.changes[path]
             with self.destination.directory(path.parent) as parent:
-                self.destination.recheck(parent, change)
-                if change.existing is None:
-                    mode = 0o700 if path in self.entries else 0o755
+                existing = change.existing if change.existing is not None else created_dirs.get(path)
+                self.destination.recheck(parent, Change(path, existing))
+                if existing is None:
+                    entry = self.entries.get(path)
+                    mode = 0o700 if entry is not None and entry.owner is not None else 0o755
                     os.mkdir(path.name, mode, dir_fd=parent)
+                    created = self.destination.lookup(parent, path)
+                    if created is None or _kind(created) != "directory":
+                        raise CaptureError(f"restore destination changed at {path}")
+                    created_dirs[path] = created
         for path, entry in self.entries.items():
             if entry.type in {"file", "symlink"}:
                 self._write(path, entry)

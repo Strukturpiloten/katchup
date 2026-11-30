@@ -6,7 +6,15 @@ from dataclasses import replace
 from pathlib import Path, PurePosixPath
 
 from katchup.capture_fs import CaptureError
-from katchup.capture_volume import _engine, _inspect, _podman_ids, _run, _validate_tar
+from katchup.capture_volume import (
+    _docker,
+    _docker_identity,
+    _engine,
+    _inspect,
+    _podman_ids,
+    _run,
+    _validate_tar,
+)
 from katchup.config import Volume
 from katchup.manifest import Component
 from katchup.restore_tree import Destination, TreeRestore, _kind, safe_link, saved_selection
@@ -47,9 +55,10 @@ def _archive_entries(archive: Path, target: Path) -> dict[Path, str]:
             # Native tar streams may omit directory records for implicit parents.
             if entries.setdefault(parent, "directory") != "directory":
                 raise CaptureError(f"Podman archive traverses a non-directory at {parent}")
+    symlinks = {path: link for path, link in links.items() if entries[path] == "symlink"}
     for path, link in links.items():
         if entries[path] == "symlink":
-            safe_link(path, link, entries)
+            safe_link(path, symlinks, entries)
         else:
             relative = PurePosixPath(link)
             if relative.is_absolute() or ".." in relative.parts or entries.get(target / relative) != "file":
@@ -114,6 +123,7 @@ class VolumeRestore:
         self.engine = _engine(self.volume)
         self.storage = _inspect(self.volume, self.engine)
         self.target = Path(self.storage.mountpoint)
+        self.docker_identity = self._check_docker_view() if volume.engine == "docker" else None
         self.archive = run / artifact["path"]
         if self.native:
             self.backend = Destination(resolve_selection(self.target), private)
@@ -128,6 +138,14 @@ class VolumeRestore:
                 run, artifact, saved, self.target, self.mode, private,
                 owner=_ownership(component, self.engine),
             )
+
+    def _check_docker_view(self) -> tuple[str, str]:
+        identity = _docker_identity(self.target)
+        _run(_docker(self.volume, self.engine, "true", identity),
+             "Docker mounted view identity check (local storage and helper image required)")
+        if _docker_identity(self.target) != identity:
+            raise CaptureError("Docker destination volume identity changed during inspection")
+        return identity
 
     def _inspect_native(self) -> list[dict]:
         with self.backend.directory(self.target) as fd:
@@ -152,9 +170,11 @@ class VolumeRestore:
             "mode": self.mode, **changes,
         }
 
-    def apply(self) -> None:
+    def apply(self, created_dirs: dict[Path, os.stat_result]) -> None:
         if _inspect(self.volume, self.engine) != self.storage:
             raise CaptureError("destination volume identity changed after planning")
+        if self.docker_identity is not None and self._check_docker_view() != self.docker_identity:
+            raise CaptureError("Docker destination volume identity changed after planning")
         if self.native:
             self._inspect_native()
             with self.archive.open("rb") as stream:
@@ -165,4 +185,4 @@ class VolumeRestore:
                 with self.backend.destination.directory(self.target) as fd:
                     if os.listdir(fd):
                         raise CaptureError(f"restore volume is not empty at {self.target}")
-            self.backend.apply()
+            self.backend.apply(created_dirs)

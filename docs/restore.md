@@ -7,9 +7,9 @@ local Podman container to the configured database endpoint.
 ```sh
 katchup --config examples/config.yaml restore demo/site --run 0123456789abcdef0123456789abcdef
 katchup --config examples/config.yaml restore demo/site --run 0123456789abcdef0123456789abcdef \
-  --component files/assets --component databases/app --output json
+  --component files/project --component databases/records --output json
 katchup --config examples/config.yaml restore demo/site --run 0123456789abcdef0123456789abcdef \
-  --component files/assets --apply
+  --component files/project --apply
 ```
 
 Use the run ID shown by `katchup backups demo/site`. Omitting
@@ -36,12 +36,14 @@ metadata so its permissions and ownership do not change around that path.
 `overwrite` creates or replaces selected files and preserves other
 entries. `mirror` also removes extra entries within the saved roots.
 Excluded subtrees, their necessary parents, and unselected siblings stay in
-place. Directory/file type conflicts block the plan. Relative symbolic
-links must lead through known directories to restored entries. Absolute
-links, dangling links, links through other symbolic links, symbolic links
-in destination parent paths, and nested mounts within the selection block
-the plan. Replace existing leaf symlinks by writing the saved entry at the
-same path. Use a separate path from collector history.
+place. Another component can restore into a saved exclusion. Components
+can also create a shared missing parent while restoring disjoint trees.
+Directory/file type conflicts block the plan. Relative symbolic links and
+link chains must resolve within the saved selection through known entries.
+Absolute links, dangling links, link cycles, symbolic links in destination
+parent paths, and nested mounts within the selection block the plan.
+Replace existing leaf symlinks by writing the saved entry at the same path.
+Use a separate path from collector history.
 
 ## Named volumes
 
@@ -58,7 +60,9 @@ the destination. For Podman filesystem trees, the saved and destination
 namespace maps resolve host ownership through the volume's logical IDs.
 Native Podman import handles its own namespace. Docker filesystem restores
 use the trusted local Unix socket context and require a rootful daemon
-without user namespace remapping.
+without user namespace remapping. Install the configured helper image
+locally. A read-only helper verifies that the mounted view matches the
+inspected host path during planning and again before apply.
 
 ## Databases
 
@@ -74,10 +78,10 @@ Provision the destination database before restoring. With `require-empty`,
 the client checks for existing database objects before import. MariaDB
 checks for database-wide `SELECT`, `EXECUTE`, and `EVENT` privileges so
 it can see tables, routines, and events. It reads the SQL through
-`mariadb`. PostgreSQL uses
-`psql` for checks and `pg_restore` to load the custom archive in a single
-transaction under the destination role. PostgreSQL ownership and access
-grants should be provisioned for the destination deployment. Captured
+`mariadb`. PostgreSQL uses `psql` for checks and `pg_restore` to load the
+custom archive in a single transaction. It preserves saved object owners
+and grants. Provision the referenced roles and give the restore account
+permission to assign those owners and grants before applying. Captured
 PostgreSQL globals are listed for separate review and manual recovery.
 
 Set `restore.mode: replace` to drop and recreate the named database

@@ -8,7 +8,7 @@ from pathlib import Path
 import pytest
 from typer.testing import CliRunner
 
-from katchup import restore_db, restore_volume, storage
+from katchup import restore_db, restore_tree, restore_volume, storage
 from katchup.capture import capture_source
 from katchup.capture_fs import CaptureError
 from katchup.capture_volume import _VolumeStorage
@@ -121,6 +121,119 @@ def test_overwrite_creates_parents_and_replaces_a_link_without_following_it(tmp_
     assert (target / "unrelated").read_text() == "untouched"
 
 
+@pytest.mark.parametrize("child_first", [False, True])
+def test_another_component_can_own_an_excluded_subtree(tmp_path, publish, child_first):
+    primary = tmp_path / "source"
+    child = primary / "separate"
+    child.mkdir(parents=True)
+    (primary / "primary").write_text("saved parent")
+    (child / "secondary").write_text("saved child")
+    target = tmp_path / "destination"
+    files = {
+        "a" if child_first else "z": {
+            "path": str(child), "restore": {"path": str(target / "separate"), "mode": "mirror"},
+        },
+        "z" if child_first else "a": {
+            "path": str(primary), "exclude": ["separate"],
+            "restore": {"path": str(target), "mode": "mirror"},
+        },
+    }
+    config = configure(tmp_path, files=files)
+    run = publish(config)
+    assert restore(config, run)["ok"]
+    assert not target.exists()
+    assert restore(config, run, "--apply")["ok"]
+    assert (target / "separate/secondary").read_text() == "saved child"
+    assert (target / "primary").read_text() == "saved parent"
+
+
+@pytest.mark.parametrize("swap_parent", [False, True])
+def test_disjoint_components_share_missing_parents(tmp_path, publish, monkeypatch, swap_parent):
+    target = tmp_path / "missing/destination"
+    files = {}
+    for name in ("foo", "bar"):
+        origin = tmp_path / name
+        origin.mkdir()
+        (origin / "data").write_text(name)
+        files[name] = {"path": str(origin), "restore": {"path": str(target / name)}}
+    config = configure(tmp_path, files=files)
+    run = publish(config)
+    assert restore(config, run)["ok"]
+    assert not target.parent.exists()
+
+    if swap_parent:
+        first_apply = restore_tree.TreeRestore.apply
+        calls = 0
+
+        def swap_after_first(self, created_dirs):
+            nonlocal calls
+            first_apply(self, created_dirs)
+            calls += 1
+            if calls == 1:
+                target.rename(tmp_path / "original_parent")
+                target.mkdir()
+
+        monkeypatch.setattr(restore_tree.TreeRestore, "apply", swap_after_first)
+        _, failed = restore(config, run, "--apply", code=1)["components"]
+        assert failed["status"] == "failed"
+        assert "destination changed" in failed["error"]
+        assert not list(target.iterdir())
+    else:
+        assert restore(config, run, "--apply")["ok"]
+        assert (target / "foo/data").read_text() == "foo"
+        assert (target / "bar/data").read_text() == "bar"
+
+
+@pytest.mark.parametrize("file_in_parent", [False, True])
+def test_actual_overlap_blocks_whole_restore(tmp_path, publish, file_in_parent):
+    source = tmp_path / "source"
+    source.mkdir()
+    child = tmp_path / "child"
+    child.mkdir()
+    target = tmp_path / "target"
+    primary = {"path": str(source), "restore": {"path": str(target)}}
+    child_target = target / "child"
+    if file_in_parent:
+        (source / "child").touch()
+        child_target /= "excluded"
+        primary["exclude"] = ["child/excluded"]
+    config = configure(tmp_path, files={
+        "primary": primary,
+        "child": {"path": str(child), "restore": {"path": str(child_target)}},
+    })
+    run = publish(config)
+    results = restore(config, run, "--apply", code=1)["components"]
+    assert {row["status"] for row in results} == {"blocked", "skipped"}
+    assert not target.exists()
+
+
+@pytest.mark.parametrize("mode", ["internal", "escape", "cycle"])
+def test_saved_symbolic_link_chains(tmp_path, publish, mode):
+    source = tmp_path / "source"
+    (source / "foo").mkdir(parents=True)
+    (source / "foo/a").write_text("saved")
+    (source / "x").symlink_to("y")
+    (source / "y").symlink_to({"internal": "foo/a", "escape": "../outside", "cycle": "x"}[mode])
+    (source / "alias").symlink_to("foo")
+    (source / "via-dir").symlink_to("alias/a")
+    target = tmp_path / "destination"
+    config = configure(tmp_path, files={"docs": {
+        "path": str(source), "restore": {"path": str(target)},
+    }})
+    run = publish(config)
+    code = 0 if mode == "internal" else 1
+    report, = restore(config, run, code=code)["components"]
+    assert not target.exists()
+    restore(config, run, "--apply", code=code)
+    if mode == "internal":
+        assert (target / "x").readlink() == Path("y")
+        assert (target / "x").read_text() == "saved"
+        assert (target / "via-dir").read_text() == "saved"
+    else:
+        assert not target.exists()
+        assert ("cycle" if mode == "cycle" else "unverified directory") in report["error"]
+
+
 @pytest.mark.parametrize("problem", ["source-link", "destination-parent-link", "outside-base", "storage"])
 def test_unsafe_restore_blocks_before_writing(tmp_path, publish, problem):
     source = tmp_path / "source"
@@ -228,6 +341,7 @@ def test_postgres_uses_archive_client_and_validates_destructive_mode(tmp_path, p
     preview, = restore(config, run_id)["components"]
     assert preview["manual_artifacts"][0].endswith("globals.sql")
     assert str(credentials) not in str(preview)
+    assert "Preserve saved PostgreSQL object ownership and grants." == preview["object_metadata"]
     assert not args_run
     result, = restore(config, run_id, "--apply", code=1 if mode == "require-empty" else 0)["components"]
     if mode == "require-empty":
@@ -237,6 +351,7 @@ def test_postgres_uses_archive_client_and_validates_destructive_mode(tmp_path, p
         assert any('DROP DATABASE "disposable_db"' in arg for args in args_run for arg in args)
         assert args_run[-1][0] == "pg_restore"
         assert "--single-transaction" in args_run[-1]
+        assert "--no-owner" not in args_run[-1] and "--no-privileges" not in args_run[-1]
 
 
 @pytest.mark.parametrize("mode", ["require-empty", "merge"])
@@ -353,11 +468,31 @@ def test_docker_filesystem_volume_checks_destination_ownership_space(tmp_path, p
 
     run = publish(config, volume_capture=captured)
     options = ["name=rootless"]
+    probe_calls = []
+    fail_probe = None
+
+    def runtime(args, operation):
+        if "info" in args:
+            return json.dumps(options)
+        assert "run" in args and "--read-only" in args
+        assert "type=volume,src=disposable,dst=/volume,readonly,volume-nocopy" in args
+        assert args[-2:] == restore_volume._docker_identity(target)
+        probe_calls.append(args)
+        if len(probe_calls) == fail_probe:
+            raise CaptureError(operation + " failed")
+        return ""
+
     monkeypatch.setattr(restore_volume, "_inspect", lambda *args: _VolumeStorage("local", target, None))
     monkeypatch.setattr(restore_volume, "_engine", lambda *args: ("docker",))
-    monkeypatch.setattr(restore_volume, "_run", lambda *args: json.dumps(options))
+    monkeypatch.setattr(restore_volume, "_run", runtime)
     assert restore(config, run, "--apply", code=1)["components"][0]["status"] == "blocked"
     options.clear()
+    fail_probe = len(probe_calls) + 1
+    assert restore(config, run, code=1)["components"][0]["status"] == "blocked"
+    assert not (target / "fixture").exists()
+    fail_probe = len(probe_calls) + 2
+    assert restore(config, run, "--apply", code=1)["components"][0]["status"] == "failed"
+    assert not (target / "fixture").exists()
     assert restore(config, run)["ok"]
     assert not (target / "fixture").exists()
     assert restore(config, run, "--apply")["ok"]
