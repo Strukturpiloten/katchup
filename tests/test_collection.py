@@ -318,6 +318,7 @@ def test_status_reports_failures_and_pending_work_until_retry_succeeds(site):
     assert offline.exit_code == 0, offline.output
     assert len(site.calls) == call_count
     status = json.loads(offline.stdout)["sources"][0]
+    assert status["local_state"] == "known"
     assert status["last_successful_collection"] == acknowledged_at.isoformat()
     assert status["last_failure"]["error"] == "synthetic acknowledgement failure"
     assert datetime.fromisoformat(status["last_failure"]["failed_at"]).utcoffset() is not None
@@ -339,6 +340,67 @@ def test_status_reports_failures_and_pending_work_until_retry_succeeds(site):
     assert status["last_failure"] is None
     assert status["pending_transfers"] == status["pending_acknowledgements"] == []
     assert status["remote"] == {"state": "known", "pending": [], "error": None}
+
+
+@pytest.mark.parametrize("check_remote", [False, True])
+def test_status_reports_busy_source_and_continues(site, monkeypatch, check_remote):
+    site.host_config.write_text(site.host_config.read_text() + (
+        "  spare:\n    files:\n      assets: {path: /srv/example-assets}\n"
+    ))
+    remote_calls = []
+
+    def list_spare(command, action, alias, lock_fd):
+        assert lock_fd is None
+        assert command[-1].split()[3] == "demo/spare"
+        remote_calls.append(alias)
+        return '{"selector": "demo/spare", "runs": []}'
+
+    monkeypatch.setattr(transport, "_run", list_spare)
+    args = ("--remote",) if check_remote else ()
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        with site.history.source(SELECTOR, create=True):
+            result = pool.submit(site.report, "status", *args, "--output", "json").result(timeout=5)
+            rendered = pool.submit(site.report, "status", SELECTOR).result(timeout=5)
+
+    assert result.exit_code == 0, result.output
+    assert "Source history is busy" in rendered.stdout
+    assert "None recorded" not in rendered.stdout
+    busy, spare = json.loads(result.stdout)["sources"]
+    assert busy == {
+        "selector": SELECTOR, "configured": True, "local_state": "busy",
+        "last_successful_collection": None, "pending_transfers": None,
+        "pending_acknowledgements": None, "last_failure": None,
+        "remote": {
+            "state": "unknown" if check_remote else "not_checked",
+            "pending": None, "error": "source history is busy" if check_remote else None,
+        },
+    }
+    assert spare["selector"] == "demo/spare"
+    assert spare["local_state"] == "known"
+    assert spare["pending_transfers"] == []
+    assert remote_calls == (["source-demo"] if check_remote else [])
+
+
+def test_remote_status_reconciles_with_collection_during_ssh_query(site, monkeypatch):
+    newer = site.capture(datetime(2025, 1, 2, tzinfo=UTC))
+    assert site.cli().exit_code == 0
+    older = site.capture(datetime(2025, 1, 1, tzinfo=UTC))
+    host, _ = site.config.source(SELECTOR)
+
+    def status_query(command, action, alias, lock_fd):
+        response = site.command(command, action, alias, lock_fd)
+        if lock_fd is None:
+            collected = collect_source(site.history, transport.SSHTransport(host, SELECTOR), Retention(1, 0, 0))
+            assert collected.published == collected.pruned == (older,)
+        return response
+
+    monkeypatch.setattr(transport, "_run", status_query)
+    result = site.report("status", SELECTOR, "--remote", "--output", "json")
+    assert result.exit_code == 0, result.output
+    status = json.loads(result.stdout)["sources"][0]
+    assert status["local_state"] == "known"
+    assert status["remote"] == {"state": "known", "pending": [], "error": None}
+    assert [run.run_id for run in site.history.list_runs()] == [newer]
 
 
 @pytest.mark.parametrize("fail_sync", [1, 2])

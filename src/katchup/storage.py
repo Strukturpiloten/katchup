@@ -62,7 +62,9 @@ class BtrfsStorage:
         return fsid, mount
 
     @contextmanager
-    def source(self, selector: str, *, create: bool = False) -> Iterator["SourceHistory"]:
+    def source(
+        self, selector: str, *, create: bool = False, blocking: bool = True,
+    ) -> Iterator["SourceHistory"]:
         """Hold the source lock for a sequence of reads and mutations."""
         host, name = _selector_parts(selector)
         path = self.history / host / name
@@ -70,7 +72,7 @@ class BtrfsStorage:
         filesystem = self._filesystem()
         for directory in (self.history, path.parent, path):
             private_directory(directory, create=create)
-        with directory_lock(path, blocking=True) as lock_fd:
+        with directory_lock(path, blocking=blocking) as lock_fd:
             history = SourceHistory(path, selector, lock_fd)
             for directory in (path, history.partial, history.published, history.receipts):
                 private_directory(directory, create=create)
@@ -107,13 +109,13 @@ class BtrfsStorage:
         return tuple(sorted(runs, key=lambda run: (run.captured_at, run.run_id, run.selector), reverse=True))
 
     @contextmanager
-    def read_source(self, selector: str) -> Iterator["SourceHistory | None"]:
+    def read_source(self, selector: str, *, blocking: bool = True) -> Iterator["SourceHistory | None"]:
         """Lock existing history without creating any storage."""
         # A source can be new or absent, but a missing manifest inside a listed
         # run is an error and must reach the caller.
         with ExitStack() as stack:
             try:
-                history = stack.enter_context(self.source(selector))
+                history = stack.enter_context(self.source(selector, blocking=blocking))
             except FileNotFoundError:
                 history = None
             yield history

@@ -14,9 +14,10 @@ katchup status --remote --output json
 ```
 
 Install shell completion with `katchup --install-completion`. The host
-filter and source selector completions read the selected configuration,
-including `--config` or `KATCHUP_CONFIG`. Type a retired selector explicitly
-or find it in the unfiltered backups report.
+filter and source selector completions, including those for plan, capture,
+capture-spool, and collect, read the selected configuration. Set it with
+`--config` or `KATCHUP_CONFIG`. Type a retired selector explicitly or find
+it in the unfiltered backups report.
 
 ## Local and remote history
 
@@ -78,6 +79,13 @@ its local history was opened. A successful retry clears the failure.
 Failures before opening writable history are reported by `collect` at the
 time they occur.
 
+If collection or another operation holds the source lock, `status` reports
+that source as busy and continues to the other sources. A remote status
+check skips busy sources. For an available source the query runs without
+holding the collector's lock, then the command checks local history against
+the returned queue. This accounts for runs collected while the query was
+in flight.
+
 ## JSON reports
 
 Use `--output json` for a single object with `version: 1`. Hosts, source
@@ -90,12 +98,13 @@ successfully. Check the remote state in automation.
 | --- | --- | --- |
 | `inventory` | `hosts` | `host`, `sources` with `selector`, `files`, `volumes`, `databases` |
 | `backups` | `sources` | `selector`, `configured`, `runs`, `remote` |
-| `status` | `sources` | `selector`, `configured`, `last_successful_collection`, `pending_transfers`, `pending_acknowledgements`, `last_failure`, `remote` |
+| `status` | `sources` | `selector`, `configured`, `local_state`, `last_successful_collection`, `pending_transfers`, `pending_acknowledgements`, `last_failure`, `remote` |
 
 A retained run has `run_id`, `captured_at`, and `components`. Every
 component has `kind`, `name`, and `format`. A failure has `failed_at` and
-`error`. Unrecorded success or failure fields are `null`. The local
-pending fields are arrays of run IDs.
+`error`. When `local_state` is `known`, unrecorded success or failure
+fields are `null` and the local pending fields are arrays of run IDs.
+When it is `busy`, all four fields are `null`.
 
 The `remote` object always has `state`, `pending`, and `error`. Its state
 is `known`, `unknown`, `not_checked`, or `retired`. A known queue has a

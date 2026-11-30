@@ -4,10 +4,11 @@ from dataclasses import dataclass
 from typing import Literal
 
 from katchup.capture_fs import CaptureError
-from katchup.config import Config, ConfigError, Host
+from katchup.config import Config, ConfigError, Host, configured_selectors
 from katchup.manifest import Component
+from katchup.spool import DirectoryBusy
 from katchup.storage import BtrfsStorage, SourceHistory
-from katchup.transport import SSHTransport
+from katchup.transport import RemoteRun, SSHTransport
 
 
 @dataclass(frozen=True)
@@ -56,19 +57,12 @@ class BackupHistory:
 class CollectionStatus:
     selector: str
     configured: bool
+    local_state: Literal["known", "busy"]
     last_successful_collection: str | None
-    pending_transfers: list[str]
-    pending_acknowledgements: list[str]
+    pending_transfers: list[str] | None
+    pending_acknowledgements: list[str] | None
     last_failure: dict[str, str] | None
     remote: RemoteQueue
-
-
-def configured_selectors(config: Config) -> dict[str, Host]:
-    return {
-        f"{host}/{source}": entry
-        for host, entry in sorted(config.hosts.items())
-        for source in sorted(entry.sources)
-    }
 
 
 def inventory_hosts(config: Config, host: str | None) -> list[HostInventory]:
@@ -93,28 +87,38 @@ def _components(components: list[Component]) -> list[dict[str, str]]:
     ]
 
 
-def _remote_queue(
-    host: Host | None, selector: str, history: SourceHistory | None,
-    retained_digests: dict[str, str], check_remote: bool,
-) -> RemoteQueue:
+def _query_ready(
+    host: Host | None, selector: str, check_remote: bool, lock_fd: int | None = None,
+) -> tuple[RemoteRun, ...] | RemoteQueue:
     if host is None:
         return RemoteQueue("retired")
     if not check_remote:
         return RemoteQueue("not_checked")
     try:
-        runs = SSHTransport(host, selector).list_ready(
-            None if history is None else history.lock_fd
-        )
+        return SSHTransport(host, selector).list_ready(lock_fd)
     except (CaptureError, OSError) as error:
         return RemoteQueue("unknown", error=str(error))
+
+
+def _remote_queue(
+    ready: tuple[RemoteRun, ...] | RemoteQueue, history: SourceHistory | None,
+    retained_digests: dict[str, str], *, observed_before_lock: bool = False,
+) -> RemoteQueue:
+    if isinstance(ready, RemoteQueue):
+        return ready
     pending = []
-    for run in reversed(runs):
+    for run in reversed(ready):
         retained = retained_digests.get(run.run_id)
         if retained is not None:
             if retained != run.manifest_sha256:
                 return RemoteQueue("unknown", error=f"manifest digest mismatch for retained run {run.run_id}")
             continue
-        if history is not None and history.receipt(run.run_id) is not None:
+        receipt = history.receipt(run.run_id) if history is not None else None
+        if receipt is not None:
+            # A concurrent collector may have published, acknowledged and
+            # pruned a run since status read the remote ready list.
+            if observed_before_lock and receipt == run.manifest_sha256:
+                continue
             return RemoteQueue("unknown", error=f"source lists already collected and pruned run {run.run_id}")
         pending.append(ReadyRunSummary(run.run_id, run.captured_at.isoformat()))
     return RemoteQueue("known", pending=pending)
@@ -135,6 +139,7 @@ def backup_history(config: Config, selector: str | None, check_remote: bool) -> 
                 raise ConfigError(f"no configured source or retained history for {selector}")
             if selector is None and not runs and (host is None or not check_remote):
                 continue
+            ready = _query_ready(host, name, check_remote, None if history is None else history.lock_fd)
             sources.append(BackupHistory(
                 name,
                 host is not None,
@@ -142,9 +147,7 @@ def backup_history(config: Config, selector: str | None, check_remote: bool) -> 
                     RetainedRunSummary(run.run_id, run.captured_at.isoformat(), _components(run.manifest["components"]))
                     for run in runs
                 ],
-                _remote_queue(host, name, history, {
-                    run.run_id: run.manifest_sha256 for run in runs
-                }, check_remote),
+                _remote_queue(ready, history, {run.run_id: run.manifest_sha256 for run in runs}),
             ))
     return sources
 
@@ -156,28 +159,44 @@ def collection_status(config: Config, selector: str | None, check_remote: bool) 
     sources = []
     for name in selectors:
         host = configured.get(name)
-        with storage.read_source(name) as history:
-            if selector is not None and host is None and history is None:
-                raise ConfigError(f"no configured source or local history for {selector}")
-            runs = history.list_runs() if history is not None else ()
-            retained = {run.run_id: run.manifest_sha256 for run in runs}
-            transfers = []
-            acknowledgements = []
-            last_success = None
-            failure = None
-            if history is not None:
-                transfers = [run_id for run_id in history.partial_run_ids() if run_id not in retained]
-                for run_id, digest in retained.items():
-                    receipt = history.receipt(run_id)
-                    if receipt is None:
-                        acknowledgements.append(run_id)
-                    elif receipt != digest:
-                        raise CaptureError(f"local receipt digest mismatch for {name} run {run_id}")
-                last_success = history.last_acknowledged_at()
-                failure = history.collection_failure()
-            sources.append(CollectionStatus(
-                name, host is not None, None if last_success is None else last_success.isoformat(),
-                transfers, acknowledgements, failure,
-                _remote_queue(host, name, history, retained, check_remote),
-            ))
+        try:
+            if check_remote and host is not None:
+                # Skip network work for an already busy source. Reconcile the
+                # remote response against local history after the query.
+                with storage.read_source(name, blocking=False):
+                    pass
+            ready = _query_ready(host, name, check_remote)
+            with storage.read_source(name, blocking=False) as history:
+                if selector is not None and host is None and history is None:
+                    raise ConfigError(f"no configured source or local history for {selector}")
+                sources.append(_local_status(name, host, history, ready))
+        except DirectoryBusy:
+            if check_remote and host is not None:
+                remote = RemoteQueue("unknown", error="source history is busy")
+            else:
+                remote = RemoteQueue("retired" if host is None else "not_checked")
+            sources.append(CollectionStatus(name, host is not None, "busy", None, None, None, None, remote))
     return sources
+
+
+def _local_status(
+    name: str, host: Host | None, history: SourceHistory | None, ready: tuple[RemoteRun, ...] | RemoteQueue,
+) -> CollectionStatus:
+    if history is None:
+        return CollectionStatus(name, host is not None, "known", None, [], [], None, _remote_queue(ready, None, {}))
+
+    retained = {run.run_id: run.manifest_sha256 for run in history.list_runs()}
+    transfers = [run_id for run_id in history.partial_run_ids() if run_id not in retained]
+    acknowledgements = []
+    for run_id, digest in retained.items():
+        receipt = history.receipt(run_id)
+        if receipt is None:
+            acknowledgements.append(run_id)
+        elif receipt != digest:
+            raise CaptureError(f"local receipt digest mismatch for {name} run {run_id}")
+    last_success = history.last_acknowledged_at()
+    return CollectionStatus(
+        name, host is not None, "known", None if last_success is None else last_success.isoformat(),
+        transfers, acknowledgements, history.collection_failure(),
+        _remote_queue(ready, history, retained, observed_before_lock=True),
+    )

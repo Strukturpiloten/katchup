@@ -9,6 +9,7 @@ from rich.text import Text
 
 from katchup.capture_fs import CaptureError
 from katchup.collector import collect_source
+from katchup.completion import complete_selector
 from katchup.config import ConfigError, load_config
 from katchup.rendering import OutputFormat
 from katchup.storage import BtrfsStorage
@@ -21,7 +22,11 @@ def _interrupt(_sig, _frame):
 
 def collect(
     ctx: typer.Context,
-    selector: Annotated[str | None, typer.Argument(help="Source selector (HOST/SOURCE). Defaults to all.")] = None,
+    selector: Annotated[
+        str | None, typer.Argument(
+            help="Source selector (HOST/SOURCE). Defaults to all.", autocompletion=complete_selector,
+        )
+    ] = None,
     bwlimit: Annotated[int | None, typer.Option(min=1, help="Maximum receive rate in KiB/s.")] = None,
     output: Annotated[OutputFormat, typer.Option(help="Report format.")] = OutputFormat.TEXT,
 ) -> None:

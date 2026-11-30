@@ -460,6 +460,14 @@ def default_config_path() -> Path:
     return config_home / "katchup" / "config.yaml"
 
 
+def configured_selectors(config: Config) -> dict[str, Host]:
+    return {
+        f"{host}/{source}": entry
+        for host, entry in sorted(config.hosts.items())
+        for source in sorted(entry.sources)
+    }
+
+
 def load_config(path: Path) -> Config:
     """Read only the global YAML and referenced host YAML files."""
     node = _document(path, "global config")

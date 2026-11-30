@@ -5,6 +5,7 @@ from typing import Annotated
 import typer
 from rich.text import Text
 
+from katchup.completion import Selector
 from katchup.capture_fs import CaptureError
 from katchup.config import ConfigError, load_config
 from katchup.plan import CapturePlan, EndpointPlan, Plan, plan_source
@@ -73,7 +74,7 @@ def _render(report: Plan) -> Text:
 
 def plan(
     ctx: typer.Context,
-    selector: Annotated[str, typer.Argument(help="Source selector (HOST/SOURCE).")],
+    selector: Selector,
     output: Annotated[OutputFormat, typer.Option(help="Report format.")] = OutputFormat.TEXT,
     check_volumes: Annotated[
         bool, typer.Option(help="Check runtime volume storage on this source host."),

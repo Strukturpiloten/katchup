@@ -1,6 +1,5 @@
 """Operator commands for discovering sources and collection progress."""
 
-from collections.abc import Iterator
 from dataclasses import asdict
 from typing import Annotated
 
@@ -8,31 +7,10 @@ import typer
 from rich.text import Text
 
 from katchup.capture_fs import CaptureError
-from katchup.config import Config, ConfigError, default_config_path, load_config
+from katchup.completion import OptionalSelector, complete_host
+from katchup.config import ConfigError, load_config
 from katchup.rendering import OutputFormat
-from katchup.reporting import (
-    RemoteQueue, backup_history, collection_status, configured_selectors, inventory_hosts,
-)
-
-
-def _completion_config(ctx: typer.Context) -> Config | None:
-    path = ctx.find_root().params.get("config")
-    try:
-        return load_config(path.expanduser() if path is not None else default_config_path())
-    except ConfigError:
-        return None
-
-
-def complete_host(ctx: typer.Context, incomplete: str) -> Iterator[str]:
-    config = _completion_config(ctx)
-    if config is not None:
-        yield from (host for host in sorted(config.hosts) if host.startswith(incomplete))
-
-
-def complete_selector(ctx: typer.Context, incomplete: str) -> Iterator[str]:
-    config = _completion_config(ctx)
-    if config is not None:
-        yield from (name for name in configured_selectors(config) if name.startswith(incomplete))
+from katchup.reporting import RemoteQueue, backup_history, collection_status, inventory_hosts
 
 
 def _render_remote(remote: RemoteQueue) -> list[str]:
@@ -80,9 +58,7 @@ def inventory(
 
 def backups(
     ctx: typer.Context,
-    selector: Annotated[
-        str | None, typer.Argument(help="Source selector (HOST/SOURCE).", autocompletion=complete_selector)
-    ] = None,
+    selector: OptionalSelector = None,
     remote: Annotated[bool, typer.Option(help="Check ready queues on configured source hosts.")] = False,
     output: Annotated[OutputFormat, typer.Option(help="Report format.")] = OutputFormat.TEXT,
 ) -> None:
@@ -112,9 +88,7 @@ def backups(
 
 def status(
     ctx: typer.Context,
-    selector: Annotated[
-        str | None, typer.Argument(help="Source selector (HOST/SOURCE).", autocompletion=complete_selector)
-    ] = None,
+    selector: OptionalSelector = None,
     remote: Annotated[bool, typer.Option(help="Check ready queues on configured source hosts.")] = False,
     output: Annotated[OutputFormat, typer.Option(help="Report format.")] = OutputFormat.TEXT,
 ) -> None:
@@ -128,6 +102,10 @@ def status(
     lines = []
     for source in sources:
         lines.append(source.selector if source.configured else f"{source.selector} (retired)")
+        if source.local_state == "busy":
+            lines.append("  Local status unknown. Source history is busy.")
+            lines.extend(_render_remote(source.remote))
+            continue
         lines.append(f"  Last successful collection   {source.last_successful_collection or 'None recorded'}")
         lines.append(f"  Pending local transfers      {', '.join(source.pending_transfers) or 'None'}")
         lines.append(f"  Pending acknowledgements     {', '.join(source.pending_acknowledgements) or 'None'}")

@@ -54,6 +54,7 @@ def test_inventory_and_empty_history_are_offline(config, monkeypatch):
         "sources": [{
             "selector": "demo/site",
             "configured": True,
+            "local_state": "known",
             "last_successful_collection": None,
             "pending_transfers": [],
             "pending_acknowledgements": [],
@@ -85,8 +86,17 @@ def test_remote_backups_include_configured_source_without_local_history(config, 
 
 
 @pytest.mark.parametrize(
-    ("args", "match"), [("backups demo/s", "demo/site"), ("status de", "demo/site"),
-                       ("inventory --host e", "empty")],
+    ("args", "match"),
+    [
+        ("backups demo/s", "demo/site"),
+        ("status demo/s", "demo/site"),
+        ("plan demo/s", "demo/site"),
+        ("capture demo/s", "demo/site"),
+        ("collect demo/s", "demo/site"),
+        ("capture-spool list demo/s", "demo/site"),
+        ("capture-spool ack demo/s", "demo/site"),
+        ("inventory --host e", "empty"),
+    ],
 )
 def test_bash_completion_reads_config(config, args, match):
     launcher = Path(sys.executable).with_name("katchup")
