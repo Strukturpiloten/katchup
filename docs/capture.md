@@ -24,6 +24,97 @@ An out-of-space failure leaves earlier ready runs available for collection.
 When a pending-run limit is reached, collect and acknowledge existing runs to
 free capacity.
 
+## Foreground capture over SSH
+
+The collector can submit a capture over a non-interactive SSH connection
+using the account that owns the source spool. Katchup runs in the foreground
+of that connection. A staging capture needs only access to the selected data
+and a private writable spool. This mode needs no root access, systemd user
+session, lingering, cron, or resident Katchup process.
+
+The collector generates and persists a request ID before its first
+submission. Use 32 lowercase hexadecimal characters, for example the hex
+form of a random UUID. A request ID identifies one logical capture within
+one `HOST/SOURCE` selector. Persist and reuse the same selector and request ID
+when retrying. The source assigns a separate 32-character hexadecimal run ID.
+An interrupted attempt reuses that run ID when restarted.
+
+Run these commands over SSH as the capture account. Use a shell-quoted remote
+command with the same Katchup executable and source configuration for every
+operation. The connection must support remote command execution and an rsync
+sender. Use public-key authentication, a verified host key, batch mode,
+and no PTY. The example uses an SSH alias with its source user and credentials
+configured and a source executable available on the non-interactive PATH.
+
+```sh
+ssh -T -oBatchMode=yes -oStrictHostKeyChecking=yes -- demo-source \
+  'katchup --config /home/example/.config/katchup/config.yaml capture-spool request demo/site 8328558d640e4ebaa5475293c9b86029 --output json'
+ssh -T -oBatchMode=yes -oStrictHostKeyChecking=yes -- demo-source \
+  'katchup --config /home/example/.config/katchup/config.yaml capture-spool status demo/site 8328558d640e4ebaa5475293c9b86029 --output json'
+```
+
+`request` runs capture synchronously if the request can start. It uses the
+same per-source lock and pending limit as ordinary `capture`. It accepts
+`--max-pending N`, with the same default of three. `status` observes an
+existing request without starting capture or deleting partial files. Both
+commands return exit status 0 and a single JSON object for protocol outcomes.
+
+```json
+{
+  "selector": "demo/site",
+  "request_id": "8328558d640e4ebaa5475293c9b86029",
+  "status": "ready",
+  "run_id": "be013d518ba44c16bf08d18ca5503def",
+  "manifest_sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+}
+```
+
+The `run_id` and `manifest_sha256` fields are JSON `null` except for
+`ready` and `acknowledged`. The digest is 64 lowercase hexadecimal characters.
+
+| Status | Returned by | Collector action |
+| --- | --- | --- |
+| `unknown` | `status` | The source has no durable allocation for this request. Submit the same request ID. |
+| `busy` | Both | The source is locked by this request, another capture, or a surviving capture subprocess. Poll status with a delay. |
+| `interrupted` | `status` | The request was allocated and no writer held the lock when checked. Replay the same request to clean up partial work and start again. |
+| `backlog_full` | `request` | The pending-ready limit blocks new work. Collect and acknowledge ready runs, then retry with the same request ID. |
+| `ready` | Both | Find the returned run ID and digest in `capture-spool list`, pull that run with rsync, verify and publish locally, then acknowledge it. |
+| `acknowledged` | Both | The receipt identifies the same completed run. Reconcile this identity with the durable collector result. Repeat the acknowledgement to finish any interrupted payload cleanup. |
+
+If SSH disconnects, the command returns a nonzero exit status, or a response
+is missing or invalid, query status on a fresh connection with the same
+selector and request ID. Treat each answer as a point-in-time observation.
+If the run has left the ready list, use request status to reconcile its
+receipt. Compare the returned selector, request ID, run ID and digest to the
+expected values before using a result. Configuration, capture and I/O errors
+use stderr and a nonzero exit status. Repeated errors require diagnosis.
+
+The source records the request-to-run mapping before creating partial work.
+It uses the ready manifest and the acknowledgement receipt to resolve
+completion, including when a connection breaks around either rename. A
+completed request bypasses the backlog check and returns the original run ID
+and digest. Keep the request records and acknowledgement receipts under
+`SPOOL/HOST/SOURCE/` for as long as a collector can replay a request. Ordinary
+`capture` does not use a request ID, and the run manifest and acknowledgement
+receipt keep their v1 format.
+
+### Foreground test coverage
+
+The regular suite exercises concurrent submissions and inherited writer locks
+with local CLI subprocesses. It injects failures immediately before and after
+the request allocation and ready renames and immediately after the receipt
+rename. It also checks backlog handling, selector scoping, and replay after
+acknowledgement.
+
+Run `KATCHUP_TEST_SSH=1 .venv/bin/python -m pytest -q tests/test_capture_request_ssh.py`
+under an unprivileged user with OpenSSH client and server installed. The tests
+start a temporary loopback SSH server with disposable keys and spool state.
+They use real SSH for concurrent submissions, dropping the connection while
+capture is active, observing a surviving writer after interrupting its parent,
+resuming after that writer exits, dropping the connection after publication
+with the reply withheld, and replaying after acknowledgement. The capture
+payloads are a staged file and a synthetic MariaDB dump.
+
 ## Filesystem backends
 
 - **Staging** copies selected entries into the spool. The manifest records the

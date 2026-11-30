@@ -11,11 +11,12 @@ import stat
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
-from typing import Iterator
+from typing import Iterator, Literal
+from uuid import uuid4
 
 from katchup.capture_fs import CaptureError, open_directory, read_mounts
 from katchup.config import Config
-from katchup.manifest import Manifest, digest, fsync_directory
+from katchup.manifest import Manifest, digest, fsync_directory, write_json
 
 _RUN_ID = re.compile(r"[0-9a-f]{32}")
 
@@ -77,6 +78,20 @@ class ReadyRun:
     manifest_sha256: str
 
 
+@dataclass(frozen=True)
+class RequestStatus:
+    selector: str
+    request_id: str
+    status: Literal["unknown", "busy", "interrupted", "backlog_full", "ready", "acknowledged"]
+    run_id: str | None = None
+    manifest_sha256: str | None = None
+
+
+def validate_request_id(request_id: str) -> None:
+    if not _RUN_ID.fullmatch(request_id):
+        raise CaptureError("request ID must be 32 lowercase hexadecimal characters")
+
+
 class SourceSpool:
     def __init__(self, config: Config, selector: str):
         host, _ = config.source(selector)
@@ -87,6 +102,7 @@ class SourceSpool:
         self.partial = self.path / "partial"
         self.ready = self.path / "ready"
         self.acknowledged = self.path / "acknowledged"
+        self.requests = self.path / "requests"
 
     def prepare(self) -> None:
         for directory in (self.root, self.host, self.path, self.partial, self.ready, self.acknowledged):
@@ -109,6 +125,79 @@ class SourceSpool:
 
     def count_partial(self) -> int:
         return len(tuple(self.partial.iterdir())) if self._exists() else 0
+
+    def request_status(self, request_id: str) -> RequestStatus:
+        """Observe a request without starting capture or removing abandoned work."""
+        validate_request_id(request_id)
+        if not self._exists():
+            return RequestStatus(self.selector, request_id, "unknown")
+        try:
+            with directory_lock(self.path):
+                return self.observe_request(request_id, busy=False)
+        except DirectoryBusy:
+            return self.observe_request(request_id, busy=True)
+
+    def observe_request(self, request_id: str, *, busy: bool) -> RequestStatus:
+        """Read the result, with the caller supplying the state of the source lock."""
+        with directory_lock(self.ready, blocking=True):
+            run_id = self._request_run_id(request_id)
+            if run_id is not None:
+                # Ack moves the same v1 manifest from ready to acknowledged.
+                for directory, status in (
+                    (self.acknowledged, "acknowledged"), (self.ready, "ready"),
+                ):
+                    path = directory / run_id
+                    try:
+                        path.lstat()
+                    except FileNotFoundError:
+                        continue
+                    run = self._read(path)
+                    # The previous process may have died just after either rename.
+                    self._sync_handoff()
+                    return RequestStatus(self.selector, request_id, status, run_id, run.manifest_sha256)
+        if busy:
+            return RequestStatus(self.selector, request_id, "busy")
+        status = "interrupted" if run_id is not None else "unknown"
+        return RequestStatus(self.selector, request_id, status)
+
+    def reserve_request(self, request_id: str) -> str:
+        """Record one run ID before starting any work, under the source lock."""
+        private_directory(self.requests, create=True)
+        run_id = self._request_run_id(request_id)
+        if run_id is None:
+            run_id = uuid4().hex
+            staging = self.requests / ".new"
+            staging.unlink(missing_ok=True)
+            write_json(staging, run_id)
+            staging.rename(self.requests / request_id)
+        # Also sync an entry left by a process that died after the rename.
+        for directory in (self.requests, self.path, self.host, self.root, self.root.parent):
+            fsync_directory(directory)
+        return run_id
+
+    def _request_run_id(self, request_id: str) -> str | None:
+        validate_request_id(request_id)
+        path = self.requests / request_id
+        try:
+            private_directory(self.requests, create=False)
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        except FileNotFoundError:
+            return None
+        with open(fd, "rb") as stream:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_size > 128:
+                raise CaptureError(f"invalid capture request record at {path}")
+            try:
+                run_id = json.loads(stream.read(128))
+            except ValueError:
+                run_id = None
+        if not isinstance(run_id, str) or not _RUN_ID.fullmatch(run_id):
+            raise CaptureError(f"invalid capture request record at {path}")
+        return run_id
+
+    def _sync_handoff(self) -> None:
+        for directory in (self.acknowledged, self.ready, self.partial):
+            fsync_directory(directory)
 
     def _read(self, path: Path) -> ReadyRun:
         private_directory(path, create=False)
@@ -149,8 +238,7 @@ class SourceSpool:
                 raise CaptureError(f"manifest digest mismatch for {self.selector} run {run_id}")
             if result.path == ready:
                 ready.rename(receipt)
-            fsync_directory(self.acknowledged)
-            fsync_directory(self.ready)
+            self._sync_handoff()
             for child in receipt.iterdir():
                 if child.name != "manifest.json":
                     if stat.S_ISDIR(child.lstat().st_mode):

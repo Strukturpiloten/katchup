@@ -1,5 +1,6 @@
 """Console entry points for scheduled capture and the collection handoff."""
 
+from contextlib import contextmanager
 from dataclasses import asdict
 from signal import SIGTERM, getsignal, signal
 from typing import Annotated
@@ -7,38 +8,32 @@ from typing import Annotated
 import typer
 from rich.text import Text
 
-from katchup.capture import DEFAULT_MAX_PENDING, capture_source
+from katchup.capture import DEFAULT_MAX_PENDING, capture_request, capture_source
 from katchup.capture_db import capture_database
 from katchup.capture_fs import CaptureError
 from katchup.completion import Selector
 from katchup.config import ConfigError, load_config
 from katchup.rendering import OutputFormat
-from katchup.spool import SourceSpool
+from katchup.spool import RequestStatus, SourceSpool
 
 Output = Annotated[OutputFormat, typer.Option(help="Report format.")]
-spool_app = typer.Typer(help="List and acknowledge ready source runs.", no_args_is_help=True)
+PendingLimit = Annotated[
+    int, typer.Option(min=1, help="Maximum unacknowledged ready runs per source.")
+]
+RequestId = Annotated[str, typer.Argument(help="Collector request ID (32 lowercase hex digits).")]
+spool_app = typer.Typer(help="Request, list and acknowledge source runs.", no_args_is_help=True)
 
 
 def _interrupt(_sig, _frame):
     raise KeyboardInterrupt
 
 
-def capture(
-    ctx: typer.Context,
-    selector: Selector,
-    output: Output = OutputFormat.TEXT,
-    max_pending: Annotated[
-        int, typer.Option(min=1, help="Maximum unacknowledged ready runs per source.")
-    ] = DEFAULT_MAX_PENDING,
-) -> None:
-    """Capture one source without connecting to the collector."""
+@contextmanager
+def _capture_errors(ctx: typer.Context):
     previous = getsignal(SIGTERM)
     signal(SIGTERM, _interrupt)
     try:
-        result = capture_source(
-            load_config(ctx.obj.config_path), selector,
-            database_capture=capture_database, max_pending=max_pending,
-        )
+        yield
     except (ConfigError, CaptureError, OSError) as error:
         ctx.obj.renderer.error(str(error))
         raise typer.Exit(1) from None
@@ -47,6 +42,20 @@ def capture(
         raise typer.Exit(130) from None
     finally:
         signal(SIGTERM, previous)
+
+
+def capture(
+    ctx: typer.Context,
+    selector: Selector,
+    output: Output = OutputFormat.TEXT,
+    max_pending: PendingLimit = DEFAULT_MAX_PENDING,
+) -> None:
+    """Capture one source without connecting to the collector."""
+    with _capture_errors(ctx):
+        result = capture_source(
+            load_config(ctx.obj.config_path), selector,
+            database_capture=capture_database, max_pending=max_pending,
+        )
     manifest = result.run.manifest
     warnings = [
         f"volumes/{component['name']}: {warning}"
@@ -68,6 +77,43 @@ def capture(
             + "".join(f"\nWarning: {warning}" for warning in warnings)
         ),
     )
+
+
+def _report_request(ctx: typer.Context, output: Output, result: RequestStatus) -> None:
+    text = f"{result.selector} request {result.request_id} is {result.status}"
+    if result.run_id is not None:
+        text += f" (run {result.run_id})"
+    ctx.obj.renderer.report(output, asdict(result), Text(text))
+
+
+@spool_app.command("request")
+def request_capture(
+    ctx: typer.Context,
+    selector: Selector,
+    request_id: RequestId,
+    output: Output = OutputFormat.TEXT,
+    max_pending: PendingLimit = DEFAULT_MAX_PENDING,
+) -> None:
+    """Capture in the foreground or replay the result for this request ID."""
+    with _capture_errors(ctx):
+        result = capture_request(
+            load_config(ctx.obj.config_path), selector, request_id,
+            database_capture=capture_database, max_pending=max_pending,
+        )
+    _report_request(ctx, output, result)
+
+
+@spool_app.command("status")
+def request_status(
+    ctx: typer.Context, selector: Selector, request_id: RequestId, output: Output = OutputFormat.TEXT,
+) -> None:
+    """Check a request without starting or restarting capture."""
+    try:
+        result = SourceSpool(load_config(ctx.obj.config_path), selector).request_status(request_id)
+    except (ConfigError, CaptureError, OSError) as error:
+        ctx.obj.renderer.error(str(error))
+        raise typer.Exit(1) from None
+    _report_request(ctx, output, result)
 
 
 @spool_app.command("list")
