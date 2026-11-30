@@ -19,13 +19,14 @@ from katchup.capture_fs import CaptureError
 from katchup.cli import app
 from katchup.config import load_config
 from katchup.manifest import ComponentResult, Payload, digest, verify_artifact
+from katchup.selection import resolve_selection
 from katchup.spool import SourceSpool
 
 SELECTOR = "demo/site"
 CLI = Path(sys.executable).with_name("katchup")
 
 
-def configure(root, *, files, databases=None, volumes=None, capture=None):
+def configure(root, *, files, databases=None, volumes=None, capture=None, other_sources=None):
     global_config = root / "config.yaml"
     global_config.write_text(json.dumps({
         "version": 1, "host_files": ["demo.yaml"],
@@ -40,7 +41,7 @@ def configure(root, *, files, databases=None, volumes=None, capture=None):
         source["capture"] = capture
     (root / "demo.yaml").write_text(json.dumps({
         "version": 1, "ssh_alias": "synthetic-collector-offline.invalid",
-        "spool": str(root / "spool"), "sources": {"site": source},
+        "spool": str(root / "spool"), "sources": {"site": source, **(other_sources or {})},
     }))
     return global_config
 
@@ -198,6 +199,78 @@ def test_plan_reports_snapshot_scratch_and_rejects_it_for_staging(tmp_path):
     assert "scratch requires the btrfs capture backend" in " ".join(result.stderr.split())
 
 
+@pytest.mark.parametrize("owner_kind", ["files", "volumes"])
+def test_host_wide_scratch_privacy_honors_other_sources_and_exclusions(tmp_path, owner_kind):
+    live = tmp_path / "live"
+    live.mkdir()
+    fixture = tmp_path / "other-tree"
+    fixture.mkdir()
+    (fixture / "public").write_text("selected fixture")
+    scratch = fixture / "scratch"
+    scratch.mkdir(mode=0o700)
+    (scratch / "private").write_text("synthetic snapshot content")
+    policy = {"backend": "btrfs", "subvolume": str(live), "scratch": str(scratch)}
+    if owner_kind == "files":
+        owner = {"files": {"origin": {"path": str(live)}}, "capture": policy}
+    else:
+        owner = {"files": {}, "volumes": {"origin": {
+            "engine": "podman", "name": "example",
+            "create": {"method": "filesystem", "capture": policy},
+        }}}
+    selection = {"path": str(fixture)}
+    config = configure(
+        tmp_path, **owner, other_sources={"other": {"files": {"outer": selection}}}
+    )
+    for selector in (SELECTOR, "demo/other"):
+        failure = execute(config, "capture", selector, check=False)
+        assert failure.returncode == 1
+        assert "demo/other files/outer" in failure.stderr
+        assert "overlap the private snapshot scratch" in " ".join(failure.stderr.split())
+        listing = execute(config, "capture-spool", "list", selector, "--output", "json")
+        assert not listing["partial"] and not listing["runs"]
+
+    selection["exclude"] = ["scratch"]
+    configure(tmp_path, **owner, other_sources={"other": {"files": {"outer": selection}}})
+    execute(config, "capture", "demo/other", "--output", "json")
+    run, = execute(config, "capture-spool", "list", "demo/other", "--output", "json")["runs"]
+    artifact, = run["manifest"]["components"][0]["artifacts"]
+    output = Path(run["path"]) / artifact["path"] / fixture.relative_to("/")
+    assert (output / "public").read_text() == "selected fixture"
+    assert not (output / "scratch").exists()
+
+
+@pytest.mark.parametrize("state", ["partial", "ready", "acknowledged"])
+def test_host_wide_scratch_cannot_collide_with_spool_state(tmp_path, state):
+    scratch = tmp_path / "spool" / "demo" / "site" / state
+    config = configure(
+        tmp_path, files={"origin": {"path": str(tmp_path / "origin")}},
+        capture={"backend": "btrfs", "subvolume": str(tmp_path / "origin"), "scratch": str(scratch)},
+        other_sources={"other": {"files": {"outer": {"path": str(tmp_path / "other-tree")}}}},
+    )
+    failure = execute(config, "capture", "demo/other", check=False)
+    assert failure.returncode == 1
+    assert "overlaps the internal spool" in " ".join(failure.stderr.split())
+    assert not (tmp_path / "spool").exists()
+
+
+def test_runtime_volume_cannot_select_another_sources_scratch(tmp_path):
+    scratch = tmp_path / "scratch"
+    scratch.mkdir(mode=0o700)
+    config = load_config(configure(
+        tmp_path, files={"origin": {"path": str(tmp_path / "origin")}},
+        capture={"backend": "btrfs", "subvolume": str(tmp_path / "origin"), "scratch": str(scratch)},
+        other_sources={"other": {"volumes": {"fixture": {
+            "engine": "podman", "name": "fixture", "create": {"method": "filesystem"},
+        }}}},
+    ))
+
+    def volume(work, cfg):
+        return work.capture_tree(resolve_selection(scratch), cfg.create.capture)
+
+    with pytest.raises(CaptureError, match="volumes/fixture: selected paths overlap"):
+        capture_source(config, "demo/other", volume_capture=volume)
+
+
 def test_failed_component_and_recovery_do_not_publish_partial_run(tmp_path):
     selected = tmp_path / "first"
     selected.write_text("complete component")
@@ -262,8 +335,6 @@ def test_contributors_finish_before_publication(tmp_path):
         return ComponentResult("demo-export-v1", (Payload("db.dump", "file"),), details={"engine": cfg.engine})
 
     def volume(work, cfg):
-        from katchup.selection import resolve_selection
-
         order.append("volume")
         assert not SourceSpool(config, SELECTOR).list_ready()
         payload = work.capture_tree(resolve_selection(mount), cfg.create.capture)
@@ -420,6 +491,38 @@ def test_real_cli_checks_bind_mounts_and_stages_from_tmpfs(tmp_path):
 
 
 @pytest.mark.skipif(
+    not os.environ.get("KATCHUP_TEST_BTRFS_DIR") or not os.environ.get("KATCHUP_TEST_PRIVATE_MOUNTS"),
+    reason="requires a disposable writable Btrfs directory and a private mount namespace",
+)
+def test_host_wide_scratch_privacy_follows_btrfs_bind_aliases():
+    with tempfile.TemporaryDirectory(dir=os.environ["KATCHUP_TEST_BTRFS_DIR"]) as name:
+        root = Path(name)
+        subvolume = root / "subvolume"
+        subprocess.run(["btrfs", "subvolume", "create", subvolume], check=True)
+        try:
+            scratch = subvolume / "scratch"
+            scratch.mkdir(mode=0o700)
+            live = subvolume / "data"
+            live.mkdir()
+            alias = root / "alias"
+            alias.mkdir()
+            subprocess.run(["mount", "--bind", scratch, alias], check=True)
+            try:
+                policy = {"backend": "btrfs", "subvolume": str(subvolume), "scratch": str(scratch)}
+                config = configure(
+                    root, files={"origin": {"path": str(live)}}, capture=policy,
+                    other_sources={"other": {"files": {"outer": {"path": str(alias)}}}},
+                )
+                failure = execute(config, "capture", "demo/other", check=False)
+                assert failure.returncode == 1
+                assert "overlap the private snapshot scratch" in " ".join(failure.stderr.split())
+            finally:
+                subprocess.run(["umount", alias], check=True)
+        finally:
+            subprocess.run(["btrfs", "subvolume", "delete", subvolume], check=True)
+
+
+@pytest.mark.skipif(
     not os.environ.get("KATCHUP_TEST_PRIVATE_MOUNTS"),
     reason="requires a disposable private mount namespace with mount permission",
 )
@@ -489,7 +592,8 @@ def test_real_cross_filesystem_capture_and_snapshot_recovery(tmp_path):
         files["btrfs-two"]["create"]["capture"]["scratch"] = files["btrfs-two"]["path"]
         configure(tmp_path, files=files)
         failure = execute(config, "capture", SELECTOR, check=False)
-        assert failure.returncode == 1 and "overlap the private snapshot scratch" in failure.stderr
+        assert failure.returncode == 1
+        assert "overlap the private snapshot scratch" in " ".join(failure.stderr.split())
         files["btrfs-two"]["create"]["capture"]["scratch"] = str(scratch_roots[1])
         configure(tmp_path, files=files)
         baseline = execute(config, "capture", SELECTOR, "--output", "json")

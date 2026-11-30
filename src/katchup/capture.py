@@ -31,7 +31,7 @@ from katchup.manifest import (
     fsync_directory,
     write_json,
 )
-from katchup.selection import PathSelection
+from katchup.selection import PathSelection, resolve_selection
 from katchup.snapshot import btrfs, remove_snapshots, take_snapshot, utc_now
 from katchup.spool import ReadyRun, SourceSpool, directory_lock, remove_tree
 
@@ -67,6 +67,8 @@ class ComponentWork:
 
     def capture_tree(self, selection: PathSelection, policy: Capture) -> ComponentResult:
         """Capture a file selection or a resolved volume mountpoint."""
+        if policy.scratch is not None and policy.scratch not in self._run.scratch_roots:
+            raise CaptureError("snapshot scratch must be declared in the host's capture policies")
         started = utc_now()
         finished = None
         mounts = read_mounts()
@@ -168,15 +170,29 @@ def capture_source(
     max_pending: int = DEFAULT_MAX_PENDING,
 ) -> CaptureResult:
     """Capture the configured source. Contributors run before ready publication."""
-    _, source = config.source(selector)
+    host, source = config.source(selector)
     spool = SourceSpool(config, selector)
     if max_pending < 1:
         raise ValueError("pending limit must be at least 1")
-    policies = [tree.create.capture for tree in source.files.values()]
-    policies.extend(volume.create.capture for volume in source.volumes.values())
-    scratch_roots = frozenset(
-        policy.scratch for policy in policies if policy is not None and policy.scratch is not None
+    components = (
+        component
+        for configured_source in host.sources.values()
+        for group in (configured_source.files, configured_source.volumes)
+        for component in group.values()
     )
+    scratch_roots = frozenset(
+        policy.scratch
+        for component in components
+        if (policy := component.create.capture) is not None and policy.scratch is not None
+    )
+    if scratch_roots:
+        mounts = read_mounts()
+        spool_selection = resolve_selection(spool.root)
+        for scratch in sorted(scratch_roots):
+            try:
+                check_private_overlap(spool_selection, scratch, mounts, "snapshot scratch")
+            except CaptureError:
+                raise CaptureError(f"snapshot scratch {scratch} overlaps the internal spool") from None
     spool.prepare()
     with directory_lock(spool.path) as lock_fd:
         partial = tuple(spool.partial.iterdir())
@@ -192,9 +208,16 @@ def capture_source(
             )
         if scratch_roots:
             mounts = read_mounts()
-            for tree in source.files.values():
-                for scratch in scratch_roots:
-                    check_private_overlap(tree.selection, scratch, mounts, "snapshot scratch")
+            for configured_name, configured_source in host.sources.items():
+                for component_name, tree in configured_source.files.items():
+                    for scratch in sorted(scratch_roots):
+                        try:
+                            check_private_overlap(tree.selection, scratch, mounts, "snapshot scratch")
+                        except CaptureError as exc:
+                            host_name = selector.split("/")[0]
+                            raise CaptureError(
+                                f"{host_name}/{configured_name} files/{component_name}: {exc}"
+                            ) from None
 
         run_id = uuid4().hex
         path = spool.partial / run_id

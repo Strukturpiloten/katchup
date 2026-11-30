@@ -22,6 +22,8 @@ class CaptureError(RuntimeError):
 
 DIRECTORY = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 FICLONE = 0x40049409  # Linux ioctl taking a source file descriptor.
+# BTRFS_IOC_FS_INFO returns a 1024-byte struct with the filesystem UUID at offset 16.
+_BTRFS_FS_INFO = 0x8400941F
 
 
 @contextmanager
@@ -83,6 +85,28 @@ def mount_id(fd: int) -> int:
         return next(int(line.split()[1]) for line in stream if line.startswith("mnt_id:"))
 
 
+def btrfs_filesystem_id(fd: int) -> str | None:
+    try:
+        info = fcntl.ioctl(fd, _BTRFS_FS_INFO, bytes(1024))
+    except OSError as exc:
+        if exc.errno in (errno.ENOTTY, errno.EOPNOTSUPP):
+            return None
+        raise
+    return info[16:32].hex()
+
+
+def _btrfs_id_at_mountpoint(point: PurePosixPath) -> str | None:
+    if point == PurePosixPath("/"):
+        with open_directory(point) as fd:
+            return btrfs_filesystem_id(fd)
+    with open_directory(point.parent) as parent:
+        fd = os.open(point.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+        try:
+            return btrfs_filesystem_id(fd)
+        finally:
+            os.close(fd)
+
+
 def check_private_overlap(
     selection: PathSelection, private: PurePosixPath, mounts: dict[PurePosixPath, Mount], label: str
 ) -> None:
@@ -91,16 +115,21 @@ def check_private_overlap(
     mount = mounts[private_mount]
     internal = mount.root / private.relative_to(private_mount)
     for point, alias in mounts.items():
-        if alias.device != mount.device:
-            continue
         if internal.is_relative_to(alias.root):
             path = point / internal.relative_to(alias.root)
-            if selection.contains(path) or any(root.is_relative_to(path) for root in selection.roots):
-                raise CaptureError(f"selected paths overlap the private {label} at {path}")
-        elif alias.root.is_relative_to(internal) and (
-            selection.contains(point) or any(root.is_relative_to(point) for root in selection.roots)
-        ):
-            raise CaptureError(f"selected paths overlap a mount of the private {label} at {point}")
+        elif alias.root.is_relative_to(internal):
+            path = point
+        else:
+            continue
+        if not (selection.contains(path) or any(root.is_relative_to(path) for root in selection.roots)):
+            continue
+        same_fs = alias.device == mount.device
+        if not same_fs and alias.kind == mount.kind == "btrfs":
+            # A bind mount of a nested Btrfs subvolume can report a different device number.
+            fsid = _btrfs_id_at_mountpoint(private_mount)
+            same_fs = fsid is not None and fsid == _btrfs_id_at_mountpoint(point)
+        if same_fs:
+            raise CaptureError(f"selected paths overlap the private {label} at {path}")
 
 
 def _metadata(src: int, dst: int, info: os.stat_result) -> None:

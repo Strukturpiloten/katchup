@@ -56,8 +56,12 @@ files:
 ```
 
 Create the scratch directory with mode `0700`, owned by the capture account.
-Keep it outside served or selected data. The spool records external scratch
-locations before creating snapshots. Keep those mounts and directories in
+Keep it separate from the spool and outside served or selected data. All
+scratch directories declared by file and volume policies on the host are
+checked against the host's file selections and resolved volume selections.
+Exclude a scratch directory explicitly if a file selection covers its parent.
+The spool records external scratch locations before creating snapshots.
+Keep those mounts and directories in
 place until a subsequent capture can remove abandoned snapshots, even if you
 change the capture settings in between. A Btrfs policy requires a working
 snapshot destination on the same filesystem as its source.

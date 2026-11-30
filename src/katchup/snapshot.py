@@ -1,7 +1,5 @@
 """Create and recover private Btrfs capture snapshots."""
 
-import errno
-import fcntl
 import json
 import os
 import stat
@@ -9,12 +7,16 @@ import subprocess
 from datetime import UTC, datetime
 from pathlib import Path
 
-from katchup.capture_fs import CaptureError, mount_id, open_directory, read_mounts
+from katchup.capture_fs import (
+    CaptureError,
+    btrfs_filesystem_id,
+    mount_id,
+    open_directory,
+    read_mounts,
+)
 from katchup.manifest import fsync_directory, write_json
 from katchup.spool import private_directory
 
-# BTRFS_IOC_FS_INFO returns a 1024-byte struct with the filesystem UUID at offset 16.
-_FS_INFO = 0x8400941F
 _JOURNAL = ".snapshot-journal"
 _INLINE = ".snapshots"
 
@@ -37,16 +39,6 @@ def btrfs(*args: str | Path, pass_fds: tuple[int, ...]) -> str:
     return result.stdout.strip()
 
 
-def _fsid(fd: int) -> str | None:
-    try:
-        info = fcntl.ioctl(fd, _FS_INFO, bytes(1024))
-    except OSError as exc:
-        if exc.errno in (errno.ENOTTY, errno.EOPNOTSUPP):
-            return None
-        raise
-    return info[16:32].hex()
-
-
 def _scratch_name(run: Path, slot: str) -> str:
     return f".katchup-{run.name}-{slot}"
 
@@ -66,13 +58,13 @@ def _create_snapshot(boundary_fd: int, destination: Path, lock_fd: int) -> tuple
 def take_snapshot(
     run: Path, index: int, boundary_fd: int, scratch: Path | None, lock_fd: int
 ) -> tuple[Path, str, str]:
-    fsid = _fsid(boundary_fd)
+    fsid = btrfs_filesystem_id(boundary_fd)
     if fsid is None:
         raise CaptureError("could not identify the configured Btrfs filesystem")
     slot = str(index)
     if scratch is None:
         with open_directory(run) as fd:
-            if _fsid(fd) != fsid:
+            if btrfs_filesystem_id(fd) != fsid:
                 raise CaptureError(
                     "spool is on a different filesystem from the Btrfs source. "
                     "Configure capture.scratch on the source filesystem"
@@ -83,7 +75,7 @@ def take_snapshot(
 
     private_directory(scratch, create=False)
     with open_directory(scratch) as fd:
-        if _fsid(fd) != fsid:
+        if btrfs_filesystem_id(fd) != fsid:
             raise CaptureError(f"snapshot scratch {scratch} is on a different filesystem from the source")
         journal = run / _JOURNAL
         private_directory(journal, create=True)
@@ -134,7 +126,7 @@ def remove_snapshots(run: Path, lock_fd: int) -> None:
             root = Path(record["root"])
             private_directory(root, create=False)
             with open_directory(root) as fd:
-                if _fsid(fd) != record["fsid"] or os.fstat(fd).st_ino != record["inode"]:
+                if (btrfs_filesystem_id(fd), os.fstat(fd).st_ino) != (record["fsid"], record["inode"]):
                     raise CaptureError(f"snapshot scratch identity changed at {root}")
                 name = _scratch_name(run, intent.stem)
                 try:
