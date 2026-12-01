@@ -100,18 +100,24 @@ def _capture(
         replayed = True
 
 
-def run_backups(config: Config, selector: str | None, bandwidth_limit: int | None = None) -> BackupReport:
-    """Take a collector-wide lock, resume its journal, and run the selected queue."""
+def backup_selectors(config: Config, selector: str | None) -> tuple[str, ...]:
+    """Select a fresh backup sequence in configuration declaration order."""
     if selector is not None:
         config.source(selector)
-    configured = tuple(f"{name}/{source}" for name, host in config.hosts.items() for source in host.sources)
+        return (selector,)
+    return tuple(f"{name}/{source}" for name, host in config.hosts.items() for source in host.sources)
+
+
+def run_backups(config: Config, selector: str | None, bandwidth_limit: int | None = None) -> BackupReport:
+    """Take a collector-wide lock, resume its journal, and run the selected queue."""
+    configured = backup_selectors(config, selector)
     storage = BtrfsStorage(config.storage.path)
     with storage.backup_lock() as (directory, lock_fd):
         journal = BackupJournal(directory)
         journal.sync()
         sequence = journal.load()
         if sequence is None:
-            sequence = BackupSequence(configured if selector is None else (selector,), selector is not None)
+            sequence = BackupSequence(configured, selector is not None)
             if sequence.remaining:
                 journal.save(sequence)
         elif selector is not None and selector != sequence.remaining[0]:

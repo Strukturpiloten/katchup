@@ -29,7 +29,7 @@ def _endpoint(endpoint: EndpointPlan) -> str:
     return f"\n          Client {client}\n          Server {server}"
 
 
-def _render(report: Plan) -> Text:
+def render_plan(report: Plan) -> Text:
     text = Text(f'{report["selector"]}\n', style="bold")
     text.append(f'Host {report["ssh_alias"]}\nSpool {report["spool"]}')
     for tree in report["files"]:
@@ -86,4 +86,4 @@ def plan(
     except (ConfigError, CaptureError) as error:
         ctx.obj.renderer.error(str(error))
         raise typer.Exit(1) from None
-    ctx.obj.renderer.report(output, report, _render(report))
+    ctx.obj.renderer.report(output, report, render_plan(report))

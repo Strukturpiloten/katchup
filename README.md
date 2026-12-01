@@ -106,6 +106,12 @@ sources in order. Use `katchup collect` to pull already captured runs.
 See [Collection and local history](docs/collection.md) for SSH setup,
 journaled retries, and retention.
 
+Preview one source with `katchup backup demo/site --dry-run` or the whole
+configured sequence with `katchup backup --dry-run`. Add `--output json`
+for a machine-readable report. The preview validates the YAML offline, with
+no source connection or collector disk required. See the [backup preview
+details](docs/collection.md#preview-the-configured-sequence).
+
 Run `katchup inventory` for configured sources, `katchup backups` for
 retained restore points, and `katchup status` for collection progress.
 See [Inventory and status](docs/inventory.md) for selectors, remote checks,
