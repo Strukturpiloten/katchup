@@ -45,6 +45,35 @@ other sources. A failed or pending backup returns exit status 1. An invocation
 interrupted by SIGINT or SIGTERM returns 130. The optional `--bwlimit` sets the
 same transfer limit as `collect`.
 
+### Preview the configured sequence
+
+Use the installed command on the backup host to preview one source or every
+configured backup before deploying to source hosts or starting a transfer.
+
+```sh
+katchup backup demo/site --dry-run
+katchup backup --dry-run
+katchup --config /path/to/config.yaml backup --dry-run --output json
+```
+
+The preview validates the global YAML, all referenced host files, and the
+selector when supplied. It shows the configured collector backend and path
+and uses the same component details as `plan` to show file selections and
+exclusions, database targets, named volumes, and capture methods. Credential
+references and values stay out of the report.
+
+The all-source preview follows `host_files` order and each host's `sources`
+declaration order. It is independent of the live journal, which a later
+live backup may resume in a different order. JSON identifies the report
+with `dry_run: true` and `sequence: "configured"`, includes the `collector`
+backend and path, and lists the ordered `sources` with `status: "planned"`.
+Invalid configuration or selectors return exit status 1.
+
+The preview needs only the YAML files. It leaves storage, locks, snapshots,
+spools and any pending backup journal untouched and starts no external
+tools. It provides no connectivity check, runtime prerequisite check,
+transfer size, or duration estimate.
+
 ## Collection only
 
 Run `katchup collect` on the collector to pull ready runs for all configured
