@@ -9,6 +9,7 @@ from katchup.backup_journal import BackupJournal, BackupSequence, PendingCapture
 from katchup.capture_fs import CaptureError
 from katchup.collector import CollectionResult, collect_source
 from katchup.config import Config, ConfigError
+from katchup.credentials import CredentialRequestError
 from katchup.spool import RequestStatus
 from katchup.storage import BtrfsStorage
 from katchup.transport import RemoteCommandError, SSHTransport
@@ -60,6 +61,7 @@ def _observe(
 
 def _capture(
     transport: SSHTransport, request_id: str, lock_fd: int, *, resumed: bool, drain: Callable[[], None],
+    request: Callable[[], RequestStatus],
 ) -> RequestStatus:
     if resumed:
         status = _observe(transport, request_id, lock_fd, "resuming an earlier request")
@@ -71,7 +73,9 @@ def _capture(
     # time bounded, and only one replay is allowed before leaving it pending.
     while True:
         try:
-            status = transport.request_capture(request_id, lock_fd)
+            status = request()
+        except CredentialRequestError:
+            raise
         except (CaptureError, OSError) as error:
             detail = str(error)
             status = _observe(transport, request_id, lock_fd, detail)
@@ -175,9 +179,19 @@ def _backup_one(
         retention = source.retention or config.retention
 
         if pending.run_id is None:
+            components = source.collector_components
+
+            def request() -> RequestStatus:
+                if components:
+                    return transport.request_with_credentials(
+                        pending.request_id, lock_fd, components, config.collector_credentials.get(name, {}),
+                    )
+                return transport.request_capture(pending.request_id, lock_fd)
+
             result = _capture(
                 transport, pending.request_id, lock_fd, resumed=resumed,
                 drain=lambda: collections.append(collect_source(storage, transport, retention)),
+                request=request,
             )
             pending = replace(pending, run_id=result.run_id, manifest_sha256=result.manifest_sha256)
             sequence = replace(sequence, capture=pending)

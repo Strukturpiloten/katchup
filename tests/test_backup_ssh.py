@@ -1,5 +1,6 @@
 """Installed CLI tests using disposable OpenSSH keys, source data and Btrfs history."""
 
+import base64
 import json
 import os
 import shutil
@@ -87,6 +88,10 @@ drop = root / "drop-dispatch"
 if event.startswith("request ") and drop.exists():
     drop.unlink()
     raise SystemExit(255)
+drop = root / "drop-credential-dispatch"
+if event.startswith("request-v1 ") and drop.exists():
+    drop.unlink()
+    raise SystemExit(1)
 drop = root / "drop-ack"
 if event.startswith("ack ") and drop.exists():
     drop.unlink()
@@ -275,6 +280,276 @@ def test_confirmed_capture_error_still_runs_other_sources(managed):
         (FIRST, "failed"), (SECOND, "completed"), (THIRD, "completed"),
     ]
     assert not report["remaining"]
+
+
+@pytest.mark.parametrize("disconnect", [False, True])
+def test_credential_request_failure_before_challenge_advances_sequence(managed, disconnect):
+    host_path = managed.path / "zz.yaml"
+    host = json.loads(host_path.read_text())
+    del host["sources"]["alpha"]
+    host["sources"]["zeta"]["databases"] = {
+        "catalog": {
+            "engine": "mariadb",
+            "create": {"database": "fixture", "credentials": {"scope": "collector"}},
+        },
+    }
+    host["spool"] = str(managed.path / "absent-parent" / "spool")
+    host_path.write_text(json.dumps(host))
+    if disconnect:
+        (managed.path / "drop-credential-dispatch").touch()
+
+    report = managed.run(code=1)
+    assert [(row["selector"], row["status"]) for row in report["sources"]] == [
+        (FIRST, "failed"), (THIRD, "completed"),
+    ]
+    assert not report["remaining"]
+    first, third = report["sources"]
+    assert "exited with status 1" in first["error"] and "absent-parent" not in first["error"]
+    request = f"request-v1 {FIRST} {first['request_id']}"
+    status = f"status {FIRST} {first['request_id']}"
+    expected = [request, status] * (2 if disconnect else 1)
+    assert managed.events()[:len(expected) + 1] == [*expected, f"request {THIRD} {third['request_id']}"]
+    managed.assert_snapshot(THIRD, third["run_id"])
+
+
+@pytest.fixture
+def mariadb(tmp_path):
+    server, installer, client, dump = (
+        shutil.which(name, path=os.defpath + ":/usr/sbin") for name in
+        ("mariadbd", "mariadb-install-db", "mariadb", "mariadb-dump")
+    )
+    assert all((server, installer, client, dump)), "the credential integration requires native MariaDB"
+    # MariaDB's socket path has a short OS limit, independent of pytest's base directory.
+    with tempfile.TemporaryDirectory(prefix="katchup-mdb-") as directory:
+        root = Path(directory)
+        env = {"HOME": directory, "XDG_CONFIG_HOME": directory, "PATH": "/usr/bin:/bin:/usr/sbin"}
+        socket = root / "db.sock"
+        data = root / "data"
+        subprocess.run(
+            [installer, "--no-defaults", "--skip-test-db", "--auth-root-authentication-method=normal",
+             f"--datadir={data}"], env=env, check=True, capture_output=True, timeout=30,
+        )
+        log = tmp_path / "mariadb.log"
+        with log.open("wb") as stream, subprocess.Popen(
+            [server, "--no-defaults", "--skip-networking", f"--datadir={data}", f"--socket={socket}",
+             f"--pid-file={root / 'pid'}"], env=env, stderr=stream,
+        ) as process:
+            connect = [client, "--no-defaults", "--protocol=socket", f"--socket={socket}", "-u", "root"]
+
+            def execute(sql):
+                return subprocess.run(connect, input=sql, env=env, capture_output=True, text=True, timeout=5)
+
+            try:
+                wait_for(lambda: process.poll() is not None or not execute("SELECT 1").returncode)
+                assert process.poll() is None, log.read_text()
+                yield socket, dump, execute
+            finally:
+                process.terminate()
+                process.wait(timeout=10)
+
+
+@pytest.mark.skipif(os.getenv("KATCHUP_TEST_COLLECTOR_MARIADB") != "1", reason="requires disposable MariaDB")
+def test_native_collector_credentials(managed, mariadb):
+    socket, native_dump, execute = mariadb
+    path = managed.path
+    host_path = path / "zz.yaml"
+    host = json.loads(host_path.read_text())
+    source = host["sources"]["zeta"]
+    source["databases"] = {}
+    secrets = []
+    bindings = {}
+
+    def sql_literal(value):
+        return "'" + value.replace("'", "''") + "'"
+
+    def login_literal(value):
+        return '"' + value.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+    for db in ("site_one", "site_two"):
+        user = f'{db} #;\'"\\$'
+        password = f' {db} synthetic #;"\'\\$()= '
+        account = sql_literal(user) + "@'localhost'"
+        setup = execute(
+            "SET sql_mode='NO_BACKSLASH_ESCAPES';"
+            f"CREATE DATABASE {db}; CREATE TABLE {db}.fixture (value VARCHAR(30));"
+            f"INSERT INTO {db}.fixture VALUES ('fixture-{db}');"
+            f"CREATE USER {account} IDENTIFIED BY {sql_literal(password)};"
+            f"GRANT SELECT, SHOW VIEW, TRIGGER ON {db}.* TO {account};"
+        )
+        assert setup.returncode == 0, setup.stderr
+        credential = path / f"{db}.cnf"
+        credential.write_text(f"[client]\nuser={login_literal(user)}\npassword={login_literal(password)}\n")
+        credential.chmod(0o600)
+        bindings[db] = str(credential)
+        contents = credential.read_bytes()
+        secrets.extend((user.encode(), password.encode(), contents, base64.b64encode(contents)))
+        source["databases"][db] = {
+            "engine": "mariadb",
+            "create": {"database": db, "host": str(socket), "credentials": {"scope": "collector"}},
+        }
+    # Fill the spool through the installed legacy host credentials flow.
+    legacy_login = path / "legacy-source.cnf"
+    legacy_login.write_bytes(Path(bindings["site_one"]).read_bytes())
+    legacy_login.chmod(0o600)
+    legacy_host = json.loads(host_path.read_text())
+    legacy_host["sources"]["zeta"]["databases"] = {
+        "site_one": {
+            "engine": "mariadb",
+            "create": {
+                **source["databases"]["site_one"]["create"],
+                "credentials": {"scope": "host", "path": str(legacy_login)},
+            },
+        },
+    }
+    host_path.write_text(json.dumps(legacy_host))
+    old = [managed.remote("capture", FIRST)["run_id"] for _ in range(3)]
+    legacy_sql = managed.spool / FIRST / "ready" / old[0] / "components/databases/site_one/database.sql"
+    assert "fixture-site_one" in legacy_sql.read_text()
+    legacy_login.unlink()
+    host_path.write_text(json.dumps(host))
+
+    config = json.loads(managed.config.read_text())
+    config["collector_credentials"] = {FIRST: bindings}
+    managed.config.write_text(json.dumps(config))
+    for credential in bindings.values():
+        Path(credential).chmod(0o000)
+    events = managed.events()
+    previews = managed.run(FIRST, "--dry-run")
+    assert previews["dry_run"] and all(value not in str(previews) for value in bindings.values())
+    inventory = subprocess.check_output(
+        [CLI, "--config", managed.config, "inventory", "--output", "json"], env=managed.env, text=True,
+    )
+    assert "site_one" in inventory and all(value not in inventory for value in bindings.values())
+    assert managed.events() == events
+    for credential in bindings.values():
+        Path(credential).chmod(0o600)
+
+    # When installed side versions/configuration disagree, no native client
+    # runs. Legacy request/status remain available on the upgraded source.
+    legacy = subprocess.run(
+        managed.ssh("katchup", "capture-spool", "request", FIRST, "8" * 32, "--max-pending", "4"),
+        capture_output=True, text=True, timeout=10,
+    )
+    assert legacy.returncode == 1 and "credential-enabled SSH backup request" in legacy.stderr
+
+    dump = path / "remote-bin/mariadb-dump"
+    marker = path / "dump-started"
+    release = path / "release-mariadb"
+    dump.write_text(f"""#!{sys.executable}
+import os
+import sys
+from pathlib import Path
+from time import monotonic, sleep
+
+root = Path({str(path)!r})
+defaults, = [a for a in sys.argv if a.startswith("--defaults-file=")]
+assert defaults.startswith("--defaults-file=/proc/self/fd/")
+fd_path = defaults.split("=", 1)[1]
+assert os.readlink(fd_path).startswith("/memfd:katchup-mariadb-login")
+assert "MYSQL_PWD" not in os.environ
+assert not any("synthetic #" in value for value in [*sys.argv, *os.environ.values()])
+(root / "dump-started").write_text(str(os.getppid()))
+deadline = monotonic() + 30
+while not (root / "release-mariadb").exists():
+    if monotonic() >= deadline:
+        raise SystemExit(1)
+    sleep(0.02)
+os.execv({native_dump!r}, [{native_dump!r}, *sys.argv[1:]])
+""")
+    dump.chmod(0o700)
+
+    with subprocess.Popen(managed.command(FIRST), env=managed.env, start_new_session=True,
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as collector:
+        try:
+            wait_for(lambda: marker.exists() and marker.read_text())
+            request_id = json.loads((managed.storage / ".backup/sequence.json").read_text())["capture"]["request_id"]
+            state = managed.remote("capture-spool", "status", FIRST, request_id)
+            assert state["status"] == "busy"
+            partial = managed.spool / FIRST / "partial"
+            attempt, = partial.iterdir()
+            os.killpg(collector.pid, signal.SIGKILL)
+            collector.communicate(timeout=5)
+            subprocess.run(managed.ssh("kill", "-KILL", marker.read_text()), check=True, timeout=5)
+            assert managed.remote("capture-spool", "status", FIRST, request_id)["status"] == "busy"
+        finally:
+            release.touch()
+            if collector.poll() is None:
+                os.killpg(collector.pid, signal.SIGKILL)
+            collector.communicate(timeout=5)
+
+    wait_for(lambda: managed.remote("capture-spool", "status", FIRST, request_id)["status"] == "interrupted")
+    (path / "drop-ack").touch()
+    row, = managed.run(FIRST, code=1)["sources"]
+    assert (row["status"], row["request_id"], row["run_id"]) == ("pending", request_id, attempt.name)
+    snapshot = managed.assert_snapshot(FIRST, attempt.name)
+    for db in bindings:
+        sql = (snapshot / "components/databases" / db / "database.sql").read_text()
+        assert f"fixture-{db}" in sql and "-- Dump completed on " in sql
+        imported = execute(f"CREATE DATABASE restore_{db}; USE restore_{db};\n{sql}")
+        assert imported.returncode == 0, imported.stderr
+        restored = execute(f"SELECT value FROM restore_{db}.fixture")
+        assert restored.returncode == 0 and restored.stdout.splitlines() == ["value", f"fixture-{db}"]
+    assert set(old) <= {
+        event.split()[2] for event in managed.events() if event.startswith(f"ack {FIRST} ")
+    }
+    assert managed.events().count(f"request-v1 {FIRST} {request_id}") == 3  # backlog, killed, retry
+    for credential in bindings.values():
+        Path(credential).unlink()
+    row, = managed.run(FIRST)["sources"]
+    assert row["status"] == "completed" and row["run_id"] == attempt.name
+    assert managed.remote("capture-spool", "status", FIRST, request_id)["status"] == "acknowledged"
+    assert not list((managed.spool / FIRST / "partial").iterdir())
+
+    failed = managed.run(FIRST, code=1)["sources"][0]
+    assert failed["status"] == "pending" and "could not read the collector credential file" in failed["error"]
+    assert not list((managed.spool / FIRST / "partial").iterdir())
+    for db, credential in bindings.items():
+        file = Path(credential)
+        user = f'{db} #;\'"\\$'
+        file.write_text(f"[client]\nuser={login_literal(user)}\npassword=incorrect-synthetic-login\n")
+        file.chmod(0o600)
+    rejected = managed.run(FIRST, code=1)["sources"][0]
+    assert (rejected["status"], rejected["request_id"]) == ("failed", failed["request_id"])
+    assert "exited with status 1" in rejected["error"] and "incorrect-synthetic-login" not in rejected["error"]
+    assert not list((managed.spool / FIRST / "ready").iterdir())
+    for credential in bindings.values():
+        Path(credential).unlink()
+    secrets.append(b"incorrect-synthetic-login")
+    for root in (path, managed.storage):
+        for file in root.rglob("*"):
+            if file.is_file() and not file.is_symlink() and file != path / "mariadb.log":
+                contents = file.read_bytes()
+                assert not any(secret in contents for secret in secrets), file
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_incompatible_source_rejects_credential_request(managed, legacy):
+    if legacy:
+        if not (old_cli := os.getenv("KATCHUP_TEST_LEGACY_CLI")):
+            pytest.skip("requires installed pre-protocol Katchup")
+        launcher = managed.path / "remote-bin/katchup"
+        launcher.unlink()
+        launcher.symlink_to(Path(old_cli))
+    host_path = managed.path / "zz.yaml"
+    host = json.loads(host_path.read_text())
+    # Opt in on the collector only.
+    collector_hosts = managed.path / "collector-hosts"
+    collector_hosts.mkdir()
+    host["sources"]["zeta"]["databases"] = {
+        "catalog": {"engine": "mariadb", "create": {"database": "fixture",
+                                                 "credentials": {"scope": "collector"}}},
+    }
+    (collector_hosts / "zz.yaml").write_text(json.dumps(host))
+    config = json.loads(managed.config.read_text())
+    config["host_files"][0] = "collector-hosts/zz.yaml"
+    config["collector_credentials"] = {FIRST: {"catalog": str(managed.path / "absent-login.cnf")}}
+    managed.config.write_text(json.dumps(config))
+
+    row, = managed.run(FIRST, code=1)["sources"]
+    expected = "did not accept the credential protocol" if legacy else "has no database components"
+    assert row["status"] == "pending" and expected in row["error"]
+    assert managed.events() == [f"request-v1 {FIRST} {row['request_id']}"]
+    assert managed.remote("capture-spool", "status", FIRST, row["request_id"])["status"] == "unknown"
 
 
 @pytest.mark.skipif(

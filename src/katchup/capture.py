@@ -24,6 +24,7 @@ from katchup.capture_fs import (
 )
 from katchup.capture_volume import capture_volume
 from katchup.config import Capture, Config, Database, Host, Source, Volume
+from katchup.credentials import CredentialScopeMismatch, MemoryCredentialsUnavailable
 from katchup.manifest import (
     Component,
     ComponentResult,
@@ -75,6 +76,7 @@ class ComponentWork:
 
     directory: Path
     _run: _Run = field(repr=False)
+    credential: bytes | None = field(default=None, repr=False)
 
     @property
     def lock_fd(self) -> int:
@@ -170,6 +172,7 @@ class ComponentWork:
 
 DatabaseCapture = Callable[[ComponentWork, Database], ComponentResult]
 VolumeCapture = Callable[[ComponentWork, Volume], ComponentResult]
+CredentialLoader = Callable[[tuple[str, ...]], dict[str, bytes]]
 
 
 @dataclass(frozen=True)
@@ -213,6 +216,7 @@ def capture_request(
     database_capture: DatabaseCapture | None = None,
     volume_capture: VolumeCapture | None = capture_volume,
     max_pending: int = DEFAULT_MAX_PENDING,
+    load_credentials: CredentialLoader | None = None,
 ) -> RequestStatus:
     """Capture in the foreground or return the result of an earlier attempt."""
     validate_request_id(request_id)
@@ -233,6 +237,7 @@ def capture_request(
             result = _capture_locked(
                 spool, host, source, lock_fd, _capture_scratch(host, spool),
                 database_capture, volume_capture, max_pending, request_id=request_id,
+                load_credentials=load_credentials,
             )
         except _BacklogFull:
             return RequestStatus(selector, request_id, "backlog_full")
@@ -275,6 +280,7 @@ def _capture_locked(
     max_pending: int,
     *,
     request_id: str | None = None,
+    load_credentials: CredentialLoader | None = None,
 ) -> CaptureResult:
     selector = spool.selector
     partial = tuple(spool.partial.iterdir())
@@ -301,6 +307,15 @@ def _capture_locked(
                             f"{host_name}/{configured_name} files/{component_name}: {exc}"
                         ) from None
 
+    expected_credentials = source.collector_components
+    credentials = {}
+    if expected_credentials:
+        if load_credentials is None:
+            raise CaptureError("collector credentials require a credential-enabled SSH backup request")
+        credentials = load_credentials(expected_credentials)
+    elif load_credentials is not None:
+        raise CredentialScopeMismatch("no database components use collector credentials for this source")
+
     run_id = uuid4().hex if request_id is None else spool.reserve_request(request_id)
     path = spool.partial / run_id
     path.mkdir(mode=0o700)
@@ -309,18 +324,20 @@ def _capture_locked(
     started_at = utc_now()
     components: list[Component] = []
 
-    def contribute(kind, name, provider, *args) -> None:
+    def contribute(kind, name, provider, *args, credential=None) -> None:
         directory = path / "components" / kind / name
         directory.mkdir(parents=True, mode=0o700)
         started = utc_now()
         try:
             if provider is None:
                 raise CaptureError("capture contributor is unavailable")
-            result = provider(ComponentWork(directory, run), *args)
+            result = provider(ComponentWork(directory, run, credential), *args)
             finished = utc_now()
             artifacts = describe_payloads(
                 path, directory, path / "verification" / kind / name, result.payloads
             )
+        except MemoryCredentialsUnavailable:
+            raise
         except (CaptureError, OSError) as exc:
             raise CaptureError(f"{kind}/{name}: {exc}") from None
         components.append({
@@ -332,7 +349,7 @@ def _capture_locked(
         })
 
     for name, database in source.databases.items():
-        contribute("databases", name, database_capture, database)
+        contribute("databases", name, database_capture, database, credential=credentials.pop(name, None))
     for name, tree in source.files.items():
         contribute("files", name, ComponentWork.capture_tree, tree.selection, tree.create.capture)
     for name, volume in source.volumes.items():

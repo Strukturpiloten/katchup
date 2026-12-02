@@ -18,6 +18,7 @@ katchup --config examples/config.yaml plan demo/site --output json
 | `storage.backend` | Required. Version 1 uses `btrfs` on the collector. |
 | `storage.path` | Required absolute directory for collector history. |
 | `retention.daily`, `weekly`, `monthly` | Default counts by period for each source. Defaults are 7, 4, and 12. A count of zero disables that tier. |
+| `collector_credentials` | Optional collector-only mapping from `HOST/SOURCE` to database component names and absolute local login file paths. |
 
 ## Host file
 
@@ -58,6 +59,15 @@ The method names shown are the defaults for their engines. The `restore` mapping
 ### Credential files
 
 Declare a reference separately under `create.credentials` or `restore.credentials`. Each reference has a `scope` of `host` or `container` and an absolute `path` in that execution context. For capture, `host` refers to the source host. For restore, it refers to the host running the restore client. A `container` reference requires the named container in the same phase.
+
+Host-executed MariaDB capture also supports `create.credentials: {scope: collector}`.
+Put that marker in the host file on both sides. Set the server address or
+socket in `create.host`, and put the login name and password in the collector
+file. Add the absolute file path to `collector_credentials[HOST/SOURCE][COMPONENT]`
+in the collector's global file. The source global file omits that mapping.
+This scope is available with `katchup backup` over SSH. See
+[Collector-local MariaDB credentials](database-capture.md#collector-local-mariadb-credentials)
+for the complete setup and valid file syntax.
 
 Use a private, client-native credentials file, such as a MariaDB option file or a PostgreSQL password file. Keep passwords and private keys in protected files or OpenSSH configuration outside katchup YAML. Operations must keep secret contents out of process arguments, manifests, and diagnostics. The planner omits credential paths from both output formats.
 

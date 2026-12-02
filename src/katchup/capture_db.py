@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING
 
 from katchup.capture_fs import CaptureError
 from katchup.config import Database, DatabaseCreate, DatabaseEndpoint
+from katchup.credentials import memory_options
 from katchup.manifest import ComponentResult, Payload
 from katchup.snapshot import utc_now
 
@@ -27,7 +28,7 @@ class _Client:
     container: str | None
     lock_fd: int
 
-    def run(self, *args: str, stdin=None, stdout=subprocess.PIPE, variables=None) -> bytes:
+    def run(self, *args: str, stdin=None, stdout=subprocess.PIPE, variables=None, option_fd=None) -> bytes:
         settings = {"LC_ALL": "C", **(variables or {})}
         command = list(args)
         if self.container is not None:
@@ -39,11 +40,16 @@ class _Client:
             for key, value in settings.items():
                 command.extend(("--env", f"{key}={value}"))
             command.extend(("--", self.container, *args))
+        env = {**os.environ, **settings}
+        inherited = (self.lock_fd,)
+        if option_fd is not None:
+            inherited += (option_fd,)
+            env.pop("MYSQL_PWD", None)
         try:
             result = subprocess.run(
-                command, env={**os.environ, **settings},
+                command, env=env,
                 stdin=stdin if stdin is not None else subprocess.DEVNULL,
-                stdout=stdout, stderr=subprocess.DEVNULL, pass_fds=(self.lock_fd,), check=False,
+                stdout=stdout, stderr=subprocess.DEVNULL, pass_fds=inherited, check=False,
             )
         except OSError:
             raise CaptureError(f"could not start {args[0]} in its execution context") from None
@@ -74,13 +80,13 @@ class _Export:
 
 
 def _export(
-    client: _Client, directory: Path, name: str, args: list[str], *, variables=None,
+    client: _Client, directory: Path, name: str, args: list[str], *, variables=None, option_fd=None,
 ) -> _Export:
     partial = directory / f".{name}.partial"
     fd = os.open(partial, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     with os.fdopen(fd, "wb") as stream:
         started_at = utc_now()
-        client.run(*args, stdout=stream, variables=variables)
+        client.run(*args, stdout=stream, variables=variables, option_fd=option_fd)
         finished_at = utc_now()
         os.fsync(stream.fileno())
     return _Export(partial, started_at, finished_at)
@@ -108,7 +114,9 @@ def _connection(endpoint: DatabaseEndpoint, user_option: str) -> list[str]:
     ]
 
 
-def _mariadb(client: _Client, directory: Path, create: DatabaseCreate) -> ComponentResult:
+def _mariadb(
+    client: _Client, directory: Path, create: DatabaseCreate, credential: bytes | None,
+) -> ComponentResult:
     endpoint = create.endpoint
     args = ["mariadb-dump"]
     if endpoint.credentials is not None:
@@ -127,7 +135,12 @@ def _mariadb(client: _Client, directory: Path, create: DatabaseCreate) -> Compon
         "--", endpoint.database,
     ))
     name = "database.sql"
-    export = _export(client, directory, name, args)
+    if credential is None:
+        export = _export(client, directory, name, args)
+    else:
+        with memory_options(credential) as (path, fd):
+            args.insert(1, f"--defaults-file={path}")
+            export = _export(client, directory, name, args, option_fd=fd)
     footer = rb"(?:^|\n)-- Dump completed on \d{4}-\d\d-\d\d +\d\d:\d\d:\d\d\n\Z"
     if re.search(footer, _tail(export.partial)) is None:
         raise CaptureError("MariaDB SQL export is missing its completion marker")
@@ -226,7 +239,9 @@ def capture_database(work: ComponentWork, database: Database) -> ComponentResult
             raise CaptureError("capture credential scope must match the client execution context")
         client.check_credentials(endpoint.credentials.path)
     if database.engine == "mariadb":
-        return _mariadb(client, work.directory, create)
+        if create.collector_credentials and work.credential is None:
+            raise CaptureError("collector credentials require a credential-enabled SSH backup request")
+        return _mariadb(client, work.directory, create, work.credential)
     if database.engine == "postgresql":
         return _postgresql(client, work.directory, create)
     raise CaptureError("unsupported database capture engine")

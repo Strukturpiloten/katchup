@@ -4,12 +4,17 @@ import json
 import os
 import shlex
 import subprocess
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path, PurePosixPath
 
 from katchup.capture_fs import CaptureError
 from katchup.config import Host
+from katchup.credentials import (
+    CHALLENGE_KEY, MEMORY_ERROR, REQUEST_ACTION, CredentialFailure, CredentialRequestError,
+    challenge, encode_logins, failure_frame, load_login, read_frame,
+)
 from katchup.run_verification import RUN_ID, SHA256, manifest_identity
 from katchup.spool import RequestStatus
 
@@ -81,10 +86,13 @@ class SSHTransport:
         self.ready = host.spool / selector / "ready"
         self.bandwidth_limit = bandwidth_limit
 
+    def _command(self, action: str, *args: str) -> str:
+        return shlex.join(("katchup", "capture-spool", action, self.selector, *args, "--output", "json"))
+
     def _spool(
         self, action: str, lock_fd: int | None, *args: str, timeout: float | None = None,
     ) -> object:
-        command = shlex.join(("katchup", "capture-spool", action, self.selector, *args, "--output", "json"))
+        command = self._command(action, *args)
         options = {} if timeout is None else {"timeout": timeout}
         output = _run(
             (*_SSH, "--", self.alias, command), f"spool {action} for {self.selector}", self.alias,
@@ -95,10 +103,7 @@ class SSHTransport:
         except (ValueError, RecursionError):
             raise CaptureError(f"invalid spool {action} response for {self.selector} via {self.alias}") from None
 
-    def _capture_status(
-        self, action: str, request_id: str, lock_fd: int, *, timeout: float | None = None,
-    ) -> RequestStatus:
-        result = self._spool(action, lock_fd, request_id, timeout=timeout)
+    def _parse_status(self, result: object, action: str, request_id: str) -> RequestStatus:
         if (
             isinstance(result, dict) and result.get("selector") == self.selector
             and result.get("request_id") == request_id
@@ -118,10 +123,90 @@ class SSHTransport:
         raise CaptureError(f"invalid spool {action} response for {self.selector} request {request_id}")
 
     def request_capture(self, request_id: str, lock_fd: int) -> RequestStatus:
-        return self._capture_status("request", request_id, lock_fd)
+        result = self._spool("request", lock_fd, request_id)
+        return self._parse_status(result, "request", request_id)
+
+    def request_with_credentials(
+        self, request_id: str, lock_fd: int, components: tuple[str, ...],
+        bindings: Mapping[str, PurePosixPath],
+    ) -> RequestStatus:
+        command = (*_SSH, "-oStdinNull=no", "--", self.alias, self._command(REQUEST_ACTION, request_id))
+        try:
+            process = subprocess.Popen(
+                command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                pass_fds=(lock_fd,), env={**os.environ, "LC_ALL": "C"},
+            )
+        except FileNotFoundError:
+            raise CredentialRequestError("ssh is required for collection") from None
+        with process:
+            try:
+                # The source sends one frame before it reads stdin. An older
+                # CLI can exit here without ever receiving a credential.
+                frame = read_frame(process.stdout.fileno())
+                response = self._credential_response(frame)
+                payload = None
+                if isinstance(response, dict) and CHALLENGE_KEY in response:
+                    if response != challenge(self.selector, request_id, components):
+                        raise CredentialRequestError(
+                            f"collector credential components disagree with the source for {self.selector}"
+                        )
+                    logins = []
+                    for name in components:
+                        if name not in bindings:
+                            raise CredentialRequestError(
+                                f"{self.selector} databases/{name} has no collector credential binding"
+                            )
+                        try:
+                            logins.append(load_login(bindings[name]))
+                        except CaptureError as error:
+                            raise CredentialRequestError(f"{self.selector} databases/{name}: {error}") from None
+                    payload = encode_logins(logins)
+                output, _ = process.communicate(input=payload)
+                if payload is not None:
+                    response = self._credential_response(output)
+                if process.returncode:
+                    self._credential_failure(
+                        request_id, response, process.returncode, negotiated=payload is not None,
+                    )
+                return self._parse_status(response, "request", request_id)
+            finally:
+                if process.poll() is None:
+                    process.kill()
+
+    def _credential_response(self, data: bytes | None) -> object:
+        if not data:
+            return None
+        try:
+            return json.loads(data)
+        except (ValueError, RecursionError):
+            raise CaptureError(f"invalid credential protocol response from {self.alias}") from None
+
+    def _credential_failure(
+        self, request_id: str, response: object, returncode: int, *, negotiated: bool,
+    ) -> None:
+        frames = {failure: failure_frame(self.selector, request_id, failure) for failure in CredentialFailure}
+        if not negotiated and response is None and returncode in (2, 127):
+            raise CredentialRequestError(
+                f"source {self.selector} did not accept the credential protocol. Check its Katchup version."
+            )
+        detail = f"credential-enabled capture via {self.alias} exited with status {returncode}"
+        if returncode == 1:
+            if response == frames[CredentialFailure.SCOPE]:
+                raise CredentialRequestError(
+                    f"source {self.selector} has no database components with collector credential scope"
+                )
+            if response == frames[CredentialFailure.EXCHANGE]:
+                raise CaptureError(f"credential exchange with {self.alias} did not complete")
+            if response == frames[CredentialFailure.MEMORY]:
+                raise RemoteCommandError(MEMORY_ERROR, returncode)
+            if response == frames[CredentialFailure.CAPTURE]:
+                raise RemoteCommandError(detail, returncode)
+        # A bare SSH exit status or unexpected frame does not confirm a source-side failure.
+        raise CaptureError(detail)
 
     def capture_status(self, request_id: str, lock_fd: int, *, timeout: float) -> RequestStatus:
-        return self._capture_status("status", request_id, lock_fd, timeout=timeout)
+        result = self._spool("status", lock_fd, request_id, timeout=timeout)
+        return self._parse_status(result, "status", request_id)
 
     def list_ready(self, lock_fd: int | None = None) -> tuple[RemoteRun, ...]:
         output = self._spool("list", lock_fd)

@@ -68,6 +68,88 @@ The component format `mariadb-sql-v1` contains `database.sql` for one
 database. Use a compatible `mariadb` client for a native import into the
 selected database on a running server.
 
+### Collector-local MariaDB credentials
+
+Use the same host definition on the collector and the source. For selector
+`demo/site`, the file is named `demo.yaml` and the database component is
+`catalog` in this example.
+
+```yaml
+version: 1
+ssh_alias: demo-backup
+spool: /var/lib/katchup/spool
+sources:
+  site:
+    databases:
+      catalog:
+        engine: mariadb
+        create:
+          database: example_catalog
+          host: mariadb.example.invalid
+          port: 3306
+          credentials:
+            scope: collector
+```
+
+In the collector's global YAML, reference the host file and bind that
+component to its private login file under `collector_credentials`.
+
+```yaml
+version: 1
+host_files: [hosts/demo.yaml]
+storage:
+  backend: btrfs
+  path: /srv/katchup
+collector_credentials:
+  demo/site:
+    catalog: /home/backup/.config/katchup/credentials/catalog.cnf
+```
+
+On the source, the global YAML also references its copy of `hosts/demo.yaml`
+and declares the required `storage` settings. Omit `collector_credentials`
+there. The SSH login's source command must resolve the installed `katchup`
+and the source's global config. Configure the collector's SSH alias with
+public-key authentication and the verified source host key. The source
+account needs access to its spool and a host `mariadb-dump` that can connect
+to the configured endpoint from there.
+
+Store one file per component in a directory controlled by the collector
+account. The file must be regular, owned by that account and mode `0600` or
+stricter, such as `0400`. A symlink at the file path is refused. The accepted
+syntax is one `[client]` section with exactly one lowercase `user` and one
+lowercase `password` assignment. Blank lines and lines beginning with `#`
+or `;` are accepted. Use LF or CRLF and keep each physical line at most
+1,024 bytes and the file at most 4,096 bytes. Extra groups, includes and
+other options are rejected. MariaDB handles quoting and escape sequences.
+For example, quotes preserve literal spaces and `#`, and `\\` and `\"`
+inside double quotes represent a literal backslash and double quote.
+
+```ini
+[client]
+user = "example backup"
+password = "example # with \\ and \" and a trailing space "
+```
+
+Run `katchup --config /path/to/collector.yaml backup demo/site` on the
+collector for one site. Omit the selector for the sequential backup or use
+that collector config with the [backup timer](schedule.md). The scheduled
+account needs read access to its login files and working SSH authentication.
+`backup --dry-run`, `plan` and `inventory` work without reading the files.
+
+Upgrade both installations before switching a component to `scope: collector`.
+Existing host and container credentials keep their original request behavior.
+Local `katchup capture` cannot start a collector-credential capture. During
+the SSH request, the source asks for the configured components when it has
+the capture lock and room in the spool. The collector opens only the
+matching local bindings. The source passes each login to its native dump
+client using an anonymous Linux file descriptor exposed through
+`/proc/self/fd`. Linux `memfd` support and access to that descriptor path
+are required. The source writes no credential file to its filesystem.
+
+If interrupted, rerun the same collector backup command to resume. A
+completed or acknowledged capture needs no credential replay. A capture
+that must run again uses the current collector files for that request.
+
 ## PostgreSQL
 
 Install `pg_dump` and `pg_restore` in the same execution context. Use a
@@ -113,4 +195,15 @@ disposable Podman containers.
 
 ```sh
 KATCHUP_DATABASE_INTEGRATION=1 uv run --locked pytest tests/test_database_capture.py
+```
+
+To exercise the collector protocol with the installed CLI, use an
+unprivileged test account, disposable Btrfs space with subvolume create and
+delete permissions, OpenSSH server, rsync and native MariaDB server and
+client tools. The fixture creates its own SSH keys and database.
+
+```sh
+KATCHUP_TEST_SSH=1 KATCHUP_TEST_COLLECTOR_MARIADB=1 \
+  KATCHUP_TEST_BTRFS_DIR=/path/to/disposable/btrfs \
+  uv run --locked pytest tests/test_backup_ssh.py -k native_collector_credentials
 ```

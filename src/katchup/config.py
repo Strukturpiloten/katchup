@@ -85,6 +85,7 @@ class DatabaseCreate:
     routines: bool = False
     events: bool = False
     globals: bool = False
+    collector_credentials: bool = False
 
 
 @dataclass(frozen=True)
@@ -130,6 +131,12 @@ class Source:
     volumes: Mapping[str, Volume]
     retention: Retention | None = None
 
+    @property
+    def collector_components(self) -> tuple[str, ...]:
+        return tuple(sorted(
+            name for name, db in self.databases.items() if db.create.collector_credentials
+        ))
+
 
 @dataclass(frozen=True)
 class Host:
@@ -144,6 +151,9 @@ class Config:
     storage: Storage
     retention: Retention
     hosts: Mapping[str, Host]
+    collector_credentials: Mapping[str, Mapping[str, PurePosixPath]] = field(
+        default_factory=lambda: MappingProxyType({}), repr=False,
+    )
 
     def source(self, selector: str) -> tuple[Host, Source]:
         """Find a host and source by their stable filename-stem/source-key selector."""
@@ -336,7 +346,7 @@ _ENDPOINT_FIELDS = ("database", "container", "host", "port", "user", "credential
 
 
 def _endpoint(
-    node: _Node, engine: str, *, database: str | None = None
+    node: _Node, engine: str, *, database: str | None = None, collector_credentials: bool = False,
 ) -> DatabaseEndpoint:
     fields = node.mapping()
     database_node = node.get("database", _MISSING if database is None else database)
@@ -351,7 +361,12 @@ def _endpoint(
     port = node.get("port").integer(1, 65535) if "port" in fields else None
     user = node.get("user").string() if "user" in fields else None
     credentials = None
-    if "credentials" in fields:
+    if collector_credentials:
+        reference = node.get("credentials")
+        reference.mapping("scope")
+        if engine != "mariadb" or container is not None or user is not None:
+            raise reference.error("collector credentials require host MariaDB capture with user in the login file")
+    elif "credentials" in fields:
         reference = node.get("credentials")
         reference.mapping("scope", "path")
         scope = reference.get("scope").choice("host", "container")
@@ -368,9 +383,11 @@ def _database(node: _Node) -> Database:
     options = ("routines", "events") if engine == "mariadb" else ("globals",)
     create.mapping("method", *_ENDPOINT_FIELDS, *options)
     capture_method = "mariadb-dump" if engine == "mariadb" else "pg_dump"
+    collector_credentials = create.get("credentials", {}).get("scope", None).value == "collector"
     capture = DatabaseCreate(
         method=create.get("method", capture_method).choice(capture_method),
-        endpoint=_endpoint(create, engine),
+        endpoint=_endpoint(create, engine, collector_credentials=collector_credentials),
+        collector_credentials=collector_credentials,
         **{option: create.get(option, False).boolean() for option in options},
     )
     restore = node.get("restore", {})
@@ -473,7 +490,7 @@ def load_config(path: Path) -> Config:
     """Read only the global YAML and referenced host YAML files."""
     node = _document(path, "global config")
     version = _version(node)
-    node.mapping("version", "host_files", "storage", "retention")
+    node.mapping("version", "host_files", "storage", "retention", "collector_credentials")
     storage = node.get("storage")
     storage.mapping("backend", "path")
     backend = storage.get("backend").choice("btrfs")
@@ -498,4 +515,13 @@ def load_config(path: Path) -> Config:
         host_paths[host_id] = host_path
         resolved_paths.add(resolved)
     hosts = {host_id: _host(host_path, host_id, policy) for host_id, host_path in host_paths.items()}
-    return Config(version, local, policy, MappingProxyType(hosts))
+    config = Config(version, local, policy, MappingProxyType(hosts))
+    credentials = node.get("collector_credentials", {})
+    bindings = {}
+    for selector in credentials.mapping():
+        _, source = config.source(selector)
+        entry = credentials.get(selector)
+        if entry.mapping().keys() - set(source.collector_components):
+            raise entry.error("bindings require a database component with collector credential scope")
+        bindings[selector] = entry.named(lambda path: path.path(allow_root=False))
+    return Config(version, local, policy, config.hosts, MappingProxyType(bindings))
