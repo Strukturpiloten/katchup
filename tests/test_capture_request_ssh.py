@@ -52,16 +52,23 @@ def ssh(tmp_path, ssh_environment):
     known = tmp_path / "known_hosts"
     known.write_text("katchup-loopback " + (tmp_path / "host.pub").read_text())
     config = tmp_path / "sshd_config"
-    environment = " ".join(f"{key}={value}" for key, value in ssh_environment.items())
+    home = tmp_path / "home"
+    home.mkdir()
+    environment = " ".join(
+        f"{key}={value}" for key, value in {
+            "HOME": home, "XDG_CONFIG_HOME": home / ".config", **ssh_environment,
+        }.items()
+    )
     config.write_text(
         f"ListenAddress 127.0.0.1\nPort {port}\nHostKey {tmp_path / 'host'}\n"
         f"PidFile {tmp_path / 'sshd.pid'}\nAuthorizedKeysFile {tmp_path / 'client.pub'}\n"
         f"AllowUsers {user}\nUsePAM no\nPermitRootLogin no\nStrictModes no\n"
         "PasswordAuthentication no\nKbdInteractiveAuthentication no\nDisableForwarding yes\n"
-        + (f"SetEnv {environment}\n" if environment else "")
+        f"PermitUserRC no\nSetEnv {environment}\n"
     )
     args = (
         "ssh", "-F", "/dev/null", "-T", "-n", "-oBatchMode=yes", "-oIdentitiesOnly=yes",
+        "-oIdentityAgent=none", "-oGlobalKnownHostsFile=/dev/null",
         "-oStrictHostKeyChecking=yes", "-oHostKeyAlias=katchup-loopback",
         f"-oUserKnownHostsFile={known}", "-oConnectTimeout=3",
         "-i", str(tmp_path / "client"), "-p", str(port), "--", f"{user}@127.0.0.1",

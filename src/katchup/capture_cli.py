@@ -1,5 +1,6 @@
 """Console entry points for scheduled capture and the collection handoff."""
 
+import sys
 from contextlib import contextmanager
 from dataclasses import asdict
 from signal import SIGTERM, getsignal, signal
@@ -13,6 +14,9 @@ from katchup.capture_db import capture_database
 from katchup.capture_fs import CaptureError
 from katchup.completion import Selector
 from katchup.config import ConfigError, load_config
+from katchup.credentials import (
+    REQUEST_ACTION, MemoryCredentialsUnavailable, challenge, encode_frame, read_logins,
+)
 from katchup.rendering import OutputFormat
 from katchup.spool import RequestStatus, SourceSpool
 
@@ -100,6 +104,30 @@ def request_capture(
             load_config(ctx.obj.config_path), selector, request_id,
             database_capture=capture_database, max_pending=max_pending,
         )
+    _report_request(ctx, output, result)
+
+
+@spool_app.command(REQUEST_ACTION, hidden=True)
+def request_with_credentials(
+    ctx: typer.Context, selector: Selector, request_id: RequestId,
+    output: Output = OutputFormat.JSON, max_pending: PendingLimit = DEFAULT_MAX_PENDING,
+) -> None:
+    """Negotiate and receive a version 1 collector credential payload."""
+    def receive(components: tuple[str, ...]) -> dict[str, bytes]:
+        sys.stdout.buffer.write(encode_frame(challenge(selector, request_id, components)))
+        sys.stdout.buffer.flush()
+        return read_logins(sys.stdin.fileno(), components)
+
+    with _capture_errors(ctx):
+        try:
+            result = capture_request(
+                load_config(ctx.obj.config_path), selector, request_id,
+                database_capture=capture_database, max_pending=max_pending,
+                load_credentials=receive,
+            )
+        except MemoryCredentialsUnavailable:
+            print('{"error":"memory_unavailable"}', flush=True)
+            raise
     _report_request(ctx, output, result)
 
 
