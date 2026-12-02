@@ -9,12 +9,10 @@ import re
 import shutil
 import stat
 from collections.abc import Iterable
-from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
-from typing import Iterator
 
-from katchup.selection import PathSelection
+from katchup.selection import PathSelection, open_directory
 
 
 class CaptureError(RuntimeError):
@@ -25,22 +23,6 @@ DIRECTORY = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 FICLONE = 0x40049409  # Linux ioctl taking a source file descriptor.
 # BTRFS_IOC_FS_INFO returns a 1024-byte struct with the filesystem UUID at offset 16.
 _BTRFS_FS_INFO = 0x8400941F
-
-
-@contextmanager
-def open_directory(path: PurePosixPath, *, relative_to: int | None = None) -> Iterator[int]:
-    """Pin every path component and refuse symlink parents."""
-    if path.is_absolute() == (relative_to is not None) or ".." in path.parts:
-        raise ValueError("invalid directory path for a no-follow lookup")
-    fd = os.dup(relative_to) if relative_to is not None else os.open("/", DIRECTORY)
-    try:
-        for part in path.parts if relative_to is not None else path.parts[1:]:
-            child = os.open(part, DIRECTORY, dir_fd=fd)
-            os.close(fd)
-            fd = child
-        yield fd
-    finally:
-        os.close(fd)
 
 
 def inode(info: os.stat_result) -> tuple[int, int]:
@@ -100,7 +82,7 @@ def _btrfs_id_at_mountpoint(point: PurePosixPath) -> str | None:
     if point == PurePosixPath("/"):
         with open_directory(point) as fd:
             return btrfs_filesystem_id(fd)
-    with open_directory(point.parent) as parent:
+    with open_directory(point.parent, readable=False) as parent:
         fd = os.open(point.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
         try:
             return btrfs_filesystem_id(fd)

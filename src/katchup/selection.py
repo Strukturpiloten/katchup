@@ -3,8 +3,37 @@
 from __future__ import annotations
 
 import os
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import PurePosixPath
+
+
+@contextmanager
+def open_directory(
+    path: PurePosixPath, *, relative_to: int | None = None, readable: bool = True,
+) -> Iterator[int]:
+    """Pin directory components without links, opening only the final one for read if needed."""
+    if path.is_absolute() == (relative_to is not None) or ".." in path.parts:
+        raise ValueError("invalid directory path for a no-follow lookup")
+    parts = path.parts if relative_to is not None else path.parts[1:]
+    directory = os.O_DIRECTORY | os.O_NOFOLLOW
+    lookup = os.O_PATH | directory
+    final = os.O_RDONLY | directory if readable else lookup
+    if relative_to is None:
+        fd = os.open("/", lookup if parts else final)
+    elif parts or not readable:
+        fd = os.dup(relative_to)
+    else:
+        fd = os.open(".", final, dir_fd=relative_to)
+    try:
+        for index, part in enumerate(parts):
+            child = os.open(part, final if index == len(parts) - 1 else lookup, dir_fd=fd)
+            os.close(fd)
+            fd = child
+        yield fd
+    finally:
+        os.close(fd)
 
 
 def source_path(value: str, *, base: PurePosixPath | None = None) -> PurePosixPath:
@@ -53,18 +82,10 @@ class PathSelection:
         """
         if root not in self.roots:
             raise ValueError("expected a selected root")
-        flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
-        fd = os.open("/", flags)
-        try:
+        with open_directory(root.parent, readable=False) as parent:
             if root == PurePosixPath("/"):
-                return os.fstat(fd)
-            for part in root.parts[1:-1]:
-                child_fd = os.open(part, flags, dir_fd=fd)
-                os.close(fd)
-                fd = child_fd
-            return os.stat(root.name, dir_fd=fd, follow_symlinks=False)
-        finally:
-            os.close(fd)
+                return os.fstat(parent)
+            return os.stat(root.name, dir_fd=parent, follow_symlinks=False)
 
 
 def resolve_selection(

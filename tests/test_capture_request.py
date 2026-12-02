@@ -1,3 +1,4 @@
+import os
 import re
 from pathlib import Path
 
@@ -58,6 +59,84 @@ def test_request_cli_replays_completion_even_with_full_backlog(capture_config):
     assert command("request") == acknowledged
     assert not spool.list_ready()
     assert command("request", OTHER_ID, "--max-pending", "1")["status"] == "ready"
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="directory search permissions require an unprivileged user")
+def test_request_cli_below_search_only_directories(tmp_path):
+    home = tmp_path / "home"
+    intermediate = home / "group"
+    tenant = intermediate / "tenant"
+    parent = tenant / "search-only"
+    selected_dir = parent / "assets"
+    selected_dir.mkdir(parents=True)
+    tenant.chmod(0o700)
+    selected_file = parent / "page"
+    selected_file.write_text("synthetic page")
+    (selected_dir / "image").write_text("synthetic asset")
+    config = configure(tenant, files={
+        "doc": {"path": str(parent), "include": [selected_file.name, selected_dir.name]},
+    })
+
+    def command(action, *args):
+        return execute(config, "capture-spool", action, SELECTOR, *args, "--output", "json")
+
+    restricted = (home, intermediate, parent)
+    try:
+        for directory in restricted:
+            directory.chmod(0o111)
+        assert command("status", REQUEST_ID)["status"] == "unknown"
+        assert not (tenant / "spool").exists()
+        _, source = load_config(config).source(SELECTOR)
+        selection = source.files["doc"].selection
+        assert [selection.inspect_root(root).st_ino for root in selection.roots] == [
+            selected_dir.stat().st_ino, selected_file.stat().st_ino,
+        ]
+
+        first = command("request", REQUEST_ID)
+        assert first["status"] == "ready"
+        run = tenant / "spool" / SELECTOR / "ready" / first["run_id"]
+        tree = run / "components/files/doc/tree" / parent.relative_to("/")
+        assert (tree / "page").read_text() == "synthetic page"
+        assert (tree / "assets/image").read_text() == "synthetic asset"
+        assert command("status", REQUEST_ID) == first
+
+        # An existing spool also works when its immediate parent only permits search.
+        tenant.chmod(0o111)
+        selected_file.write_text("changed after capture")
+        assert command("request", REQUEST_ID) == first
+        assert (tree / "page").read_text() == "synthetic page"
+        receipt = command("ack", first["run_id"], first["manifest_sha256"])
+        assert receipt["acknowledged"] and command("status", REQUEST_ID)["status"] == "acknowledged"
+    finally:
+        tenant.chmod(0o700)
+        for directory in restricted:
+            directory.chmod(0o700)
+
+
+@pytest.mark.parametrize("symlink", [False, True])
+def test_request_cli_rejects_non_private_spool(tmp_path, symlink):
+    tenant = tmp_path / "tenant"
+    tenant.mkdir()
+    content = tmp_path / "page"
+    content.write_text("synthetic page")
+    config = configure(tenant, files={"doc": {"path": str(content)}})
+    spool = tenant / "spool"
+    if symlink:
+        target = tmp_path / "elsewhere"
+        target.mkdir(mode=0o700)
+        spool.symlink_to(target, target_is_directory=True)
+    else:
+        spool.mkdir()
+        spool.chmod(0o755)
+    try:
+        tenant.chmod(0o111)
+        for action in ("status", "request"):
+            result = execute(config, "capture-spool", action, SELECTOR, REQUEST_ID, check=False)
+            assert result.returncode == 1
+            assert ("Not a directory" if symlink else "mode 0700") in result.stderr
+        assert not (spool / "demo").exists()
+    finally:
+        tenant.chmod(0o700)
 
 
 @pytest.mark.parametrize(("boundary", "after_rename", "status"), [

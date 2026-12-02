@@ -98,7 +98,7 @@ def _delete_snapshots(path: Path, lock_fd: int, *, external: bool) -> None:
         for name in sorted(os.listdir(fd)):
             if (name != "snapshot" if external else not name.isdecimal()):
                 raise CaptureError(f"unexpected snapshot scratch entry at {path / name}")
-            with open_directory(Path(name), relative_to=fd) as subvolume:
+            with open_directory(Path(name), relative_to=fd, readable=False) as subvolume:
                 info = os.fstat(subvolume)
                 if info.st_ino != 256 or mount_id(subvolume) != mount_id(fd):
                     raise CaptureError(f"unexpected snapshot scratch entry at {path / name}")

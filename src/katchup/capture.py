@@ -111,7 +111,7 @@ class ComponentWork:
                 expected_mount = mount_id(anchor)
             else:
                 expected_mount = mounts[live_mount].mount_id
-            with open_directory(offset.parent, relative_to=anchor) as parent:
+            with open_directory(offset.parent, relative_to=anchor, readable=False) as parent:
                 copier.visit(
                     root, parent, offset.name or ".", target,
                     CopyBoundary(live_mount, expected_mount, device, snapshot),
@@ -131,7 +131,7 @@ class ComponentWork:
                     visit(root, root.relative_to(boundary), mount, anchor=fd,
                           device=info.st_dev, check_only=True)
                 snapshot_dir, started, finished = self._run.snapshot(fd, policy.scratch)
-            with open_directory(snapshot_dir) as fd:
+            with open_directory(snapshot_dir, readable=False) as fd:
                 for root in selection.roots:
                     visit(root, root.relative_to(boundary), mount, anchor=fd,
                           device=os.fstat(fd).st_dev, snapshot=True)
