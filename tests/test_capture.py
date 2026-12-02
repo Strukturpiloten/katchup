@@ -115,6 +115,49 @@ def test_real_cli_stages_verifies_and_acknowledges(tmp_path):
     ] == 2
 
 
+@pytest.mark.skipif(os.geteuid() == 0, reason="source permission checks require an unprivileged user")
+@pytest.mark.parametrize("restriction", ["symlink", "no-search", "unreadable-file", "unlistable-directory"])
+def test_real_cli_rejects_unavailable_selected_content(tmp_path, restriction):
+    parent = tmp_path / "live"
+    selected_dir = parent / "assets"
+    selected_dir.mkdir(parents=True)
+    selected_file = selected_dir / "page"
+    selected_file.write_text("synthetic page")
+    root = selected_dir if restriction == "unlistable-directory" else selected_file
+    change = None
+    if restriction == "symlink":
+        alias = tmp_path / "alias"
+        alias.symlink_to(parent, target_is_directory=True)
+        root = alias / root.relative_to(parent)
+    elif restriction == "no-search":
+        change = parent
+        change.chmod(0o400)
+    elif restriction == "unreadable-file":
+        change = selected_file
+        change.chmod(0o000)
+    else:
+        change = selected_dir
+        change.chmod(0o111)
+
+    try:
+        config_path = configure(tmp_path, files={"doc": {"path": str(root)}})
+        config = load_config(config_path)
+        _, source = config.source(SELECTOR)
+        selection = source.files["doc"].selection
+        if restriction in {"symlink", "no-search"}:
+            with pytest.raises(OSError):
+                selection.inspect_root(root)
+        else:
+            assert selection.inspect_root(root).st_ino == root.stat().st_ino
+
+        rejected = execute(config_path, "capture", SELECTOR, check=False)
+        assert rejected.returncode == 1 and "files/doc" in rejected.stderr
+        assert not SourceSpool(config, SELECTOR).list_ready()
+    finally:
+        if change is not None:
+            change.chmod(0o700)
+
+
 @pytest.mark.parametrize(
     "lost", ["mode", "owner", "group", "mtime", "xattr", "acl", "default acl", "link mtime"]
 )

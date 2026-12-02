@@ -88,7 +88,7 @@ def _relative(value: str) -> PurePosixPath:
 
 
 def _file_hash(path: Path, *, sync: bool) -> tuple[int, str]:
-    with open_directory(path.parent) as parent:
+    with open_directory(path.parent, readable=False) as parent:
         fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
         with open(fd, "rb") as stream:
             info = os.fstat(fd)
@@ -202,7 +202,7 @@ def verify_artifact(run: Path, artifact: Artifact) -> None:
             return
     elif artifact["type"] == "tree" and artifact["inventory"] is not None:
         inventory = run / _relative(artifact["inventory"])
-        with open_directory(inventory.parent) as parent:
+        with open_directory(inventory.parent, readable=False) as parent:
             fd = os.open(inventory.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
             with open(fd, "rb") as stream:
                 if not stat.S_ISREG(os.fstat(fd).st_mode):

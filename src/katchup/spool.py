@@ -22,19 +22,24 @@ _RUN_ID = re.compile(r"[0-9a-f]{32}")
 
 
 def private_directory(path: Path, *, create: bool) -> None:
-    if create:
-        with open_directory(path.parent) as fd:
+    with open_directory(path.parent, readable=False) as parent:
+        if create:
             try:
-                os.mkdir(path.name, 0o700, dir_fd=fd)
-            except FileExistsError:
-                pass
-            else:
-                os.chmod(path.name, 0o700, dir_fd=fd, follow_symlinks=False)
-                os.fsync(fd)
-    with open_directory(path) as fd:
-        info = os.fstat(fd)
-        if info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != 0o700:
-            raise CaptureError(f"expected a directory owned by the capture account with mode 0700 at {path}")
+                os.stat(path.name, dir_fd=parent, follow_symlinks=False)
+            except FileNotFoundError:
+                # Creating an entry requires a parent descriptor that can be synced.
+                with open_directory(Path("."), relative_to=parent) as fd:
+                    try:
+                        os.mkdir(path.name, 0o700, dir_fd=fd)
+                    except FileExistsError:
+                        pass
+                    else:
+                        os.chmod(path.name, 0o700, dir_fd=fd, follow_symlinks=False)
+                        os.fsync(fd)
+        with open_directory(Path(path.name), relative_to=parent, readable=False) as fd:
+            info = os.fstat(fd)
+            if info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != 0o700:
+                raise CaptureError(f"expected a directory owned by the capture account with mode 0700 at {path}")
 
 
 class DirectoryBusy(CaptureError):
@@ -57,7 +62,7 @@ def remove_tree(path: Path) -> None:
     for mount in read_mounts():
         if mount.is_relative_to(path):
             raise CaptureError(f"refusing to remove a mounted path at {mount}")
-    with open_directory(path.parent) as parent:
+    with open_directory(path.parent, readable=False) as parent:
         _allow_cleanup(parent, path.name)
     shutil.rmtree(path)
 

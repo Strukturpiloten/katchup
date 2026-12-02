@@ -301,7 +301,7 @@ def _probe(
             _check_filesystem(fs)
             if any(point != path and point.is_relative_to(path) for point in mounts):
                 raise CaptureError("Podman native export volume contains a nested mount")
-            with open_directory(path.parent) as parent:
+            with open_directory(path.parent, readable=False) as parent:
                 if not stat.S_ISDIR(os.stat(path.name, dir_fd=parent, follow_symlinks=False).st_mode):
                     raise CaptureError("Podman volume mountpoint must be a directory without symlinks")
             if os.geteuid() == 0:
