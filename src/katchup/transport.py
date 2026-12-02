@@ -12,8 +12,8 @@ from pathlib import Path, PurePosixPath
 from katchup.capture_fs import CaptureError
 from katchup.config import Host
 from katchup.credentials import (
-    CHALLENGE_KEY, MEMORY_ERROR, REQUEST_ACTION, CredentialRequestError, challenge, encode_logins,
-    load_login, read_frame,
+    CHALLENGE_KEY, MEMORY_ERROR, REQUEST_ACTION, CredentialFailure, CredentialRequestError,
+    challenge, encode_logins, failure_frame, load_login, read_frame,
 )
 from katchup.run_verification import RUN_ID, SHA256, manifest_identity
 from katchup.spool import RequestStatus
@@ -162,19 +162,12 @@ class SSHTransport:
                             raise CredentialRequestError(f"{self.selector} databases/{name}: {error}") from None
                     payload = encode_logins(logins)
                 output, _ = process.communicate(input=payload)
-                if process.returncode:
-                    if payload is None and process.returncode in (1, 2, 127):
-                        raise CredentialRequestError(
-                            f"source {self.selector} did not accept the credential protocol. "
-                            "Check its Katchup version and collector credential scope."
-                        )
-                    result = self._credential_response(output)
-                    detail = MEMORY_ERROR if result == {"error": "memory_unavailable"} else (
-                        f"credential-enabled capture via {self.alias} exited with status {process.returncode}"
-                    )
-                    raise RemoteCommandError(detail, process.returncode)
                 if payload is not None:
                     response = self._credential_response(output)
+                if process.returncode:
+                    self._credential_failure(
+                        request_id, response, process.returncode, negotiated=payload is not None,
+                    )
                 return self._parse_status(response, "request", request_id)
             finally:
                 if process.poll() is None:
@@ -187,6 +180,29 @@ class SSHTransport:
             return json.loads(data)
         except (ValueError, RecursionError):
             raise CaptureError(f"invalid credential protocol response from {self.alias}") from None
+
+    def _credential_failure(
+        self, request_id: str, response: object, returncode: int, *, negotiated: bool,
+    ) -> None:
+        frames = {failure: failure_frame(self.selector, request_id, failure) for failure in CredentialFailure}
+        if not negotiated and response is None and returncode in (2, 127):
+            raise CredentialRequestError(
+                f"source {self.selector} did not accept the credential protocol. Check its Katchup version."
+            )
+        detail = f"credential-enabled capture via {self.alias} exited with status {returncode}"
+        if returncode == 1:
+            if response == frames[CredentialFailure.SCOPE]:
+                raise CredentialRequestError(
+                    f"source {self.selector} has no database components with collector credential scope"
+                )
+            if response == frames[CredentialFailure.EXCHANGE]:
+                raise CaptureError(f"credential exchange with {self.alias} did not complete")
+            if response == frames[CredentialFailure.MEMORY]:
+                raise RemoteCommandError(MEMORY_ERROR, returncode)
+            if response == frames[CredentialFailure.CAPTURE]:
+                raise RemoteCommandError(detail, returncode)
+        # A bare SSH exit status or unexpected frame does not confirm a source-side failure.
+        raise CaptureError(detail)
 
     def capture_status(self, request_id: str, lock_fd: int, *, timeout: float) -> RequestStatus:
         result = self._spool("status", lock_fd, request_id, timeout=timeout)

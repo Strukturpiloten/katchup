@@ -88,6 +88,10 @@ drop = root / "drop-dispatch"
 if event.startswith("request ") and drop.exists():
     drop.unlink()
     raise SystemExit(255)
+drop = root / "drop-credential-dispatch"
+if event.startswith("request-v1 ") and drop.exists():
+    drop.unlink()
+    raise SystemExit(1)
 drop = root / "drop-ack"
 if event.startswith("ack ") and drop.exists():
     drop.unlink()
@@ -276,6 +280,36 @@ def test_confirmed_capture_error_still_runs_other_sources(managed):
         (FIRST, "failed"), (SECOND, "completed"), (THIRD, "completed"),
     ]
     assert not report["remaining"]
+
+
+@pytest.mark.parametrize("disconnect", [False, True])
+def test_credential_request_failure_before_challenge_advances_sequence(managed, disconnect):
+    host_path = managed.path / "zz.yaml"
+    host = json.loads(host_path.read_text())
+    del host["sources"]["alpha"]
+    host["sources"]["zeta"]["databases"] = {
+        "catalog": {
+            "engine": "mariadb",
+            "create": {"database": "fixture", "credentials": {"scope": "collector"}},
+        },
+    }
+    host["spool"] = str(managed.path / "absent-parent" / "spool")
+    host_path.write_text(json.dumps(host))
+    if disconnect:
+        (managed.path / "drop-credential-dispatch").touch()
+
+    report = managed.run(code=1)
+    assert [(row["selector"], row["status"]) for row in report["sources"]] == [
+        (FIRST, "failed"), (THIRD, "completed"),
+    ]
+    assert not report["remaining"]
+    first, third = report["sources"]
+    assert "exited with status 1" in first["error"] and "absent-parent" not in first["error"]
+    request = f"request-v1 {FIRST} {first['request_id']}"
+    status = f"status {FIRST} {first['request_id']}"
+    expected = [request, status] * (2 if disconnect else 1)
+    assert managed.events()[:len(expected) + 1] == [*expected, f"request {THIRD} {third['request_id']}"]
+    managed.assert_snapshot(THIRD, third["run_id"])
 
 
 @pytest.fixture
@@ -488,15 +522,17 @@ os.execv({native_dump!r}, [{native_dump!r}, *sys.argv[1:]])
                 assert not any(secret in contents for secret in secrets), file
 
 
-@pytest.mark.skipif(not os.getenv("KATCHUP_TEST_LEGACY_CLI"), reason="requires installed pre-protocol Katchup")
-def test_legacy_source_rejects_credential_request(managed):
-    legacy = Path(os.environ["KATCHUP_TEST_LEGACY_CLI"])
-    launcher = managed.path / "remote-bin/katchup"
-    launcher.unlink()
-    launcher.symlink_to(legacy)
+@pytest.mark.parametrize("legacy", [False, True])
+def test_incompatible_source_rejects_credential_request(managed, legacy):
+    if legacy:
+        if not (old_cli := os.getenv("KATCHUP_TEST_LEGACY_CLI")):
+            pytest.skip("requires installed pre-protocol Katchup")
+        launcher = managed.path / "remote-bin/katchup"
+        launcher.unlink()
+        launcher.symlink_to(Path(old_cli))
     host_path = managed.path / "zz.yaml"
     host = json.loads(host_path.read_text())
-    # Keep the actual old source config valid and opt in on the collector only.
+    # Opt in on the collector only.
     collector_hosts = managed.path / "collector-hosts"
     collector_hosts.mkdir()
     host["sources"]["zeta"]["databases"] = {
@@ -510,7 +546,8 @@ def test_legacy_source_rejects_credential_request(managed):
     managed.config.write_text(json.dumps(config))
 
     row, = managed.run(FIRST, code=1)["sources"]
-    assert row["status"] == "pending" and "did not accept the credential protocol" in row["error"]
+    expected = "did not accept the credential protocol" if legacy else "has no database components"
+    assert row["status"] == "pending" and expected in row["error"]
     assert managed.events() == [f"request-v1 {FIRST} {row['request_id']}"]
     assert managed.remote("capture-spool", "status", FIRST, row["request_id"])["status"] == "unknown"
 

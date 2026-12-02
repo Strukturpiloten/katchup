@@ -24,7 +24,7 @@ from katchup.capture_fs import (
 )
 from katchup.capture_volume import capture_volume
 from katchup.config import Capture, Config, Database, Host, Source, Volume
-from katchup.credentials import MemoryCredentialsUnavailable
+from katchup.credentials import CredentialScopeMismatch, MemoryCredentialsUnavailable
 from katchup.manifest import (
     Component,
     ComponentResult,
@@ -314,7 +314,7 @@ def _capture_locked(
             raise CaptureError("collector credentials require a credential-enabled SSH backup request")
         credentials = load_credentials(expected_credentials)
     elif load_credentials is not None:
-        raise CaptureError("no database components use collector credentials for this source")
+        raise CredentialScopeMismatch("no database components use collector credentials for this source")
 
     run_id = uuid4().hex if request_id is None else spool.reserve_request(request_id)
     path = spool.partial / run_id

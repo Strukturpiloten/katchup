@@ -7,6 +7,7 @@ import re
 import select
 import stat
 from contextlib import contextmanager
+from enum import StrEnum
 from pathlib import PurePosixPath
 from time import monotonic
 
@@ -25,8 +26,23 @@ class CredentialRequestError(CaptureError):
     """The collector could not negotiate or supply credentials for this attempt."""
 
 
+class CredentialScopeMismatch(CaptureError):
+    """The source is configured to run without collector credentials."""
+
+
+class CredentialExchangeError(CaptureError):
+    """The source did not receive a valid credential frame."""
+
+
 class MemoryCredentialsUnavailable(CaptureError):
     """There is no usable in-memory option file in this execution context."""
+
+
+class CredentialFailure(StrEnum):
+    CAPTURE = "capture_failed"
+    SCOPE = "scope_mismatch"
+    EXCHANGE = "exchange_incomplete"
+    MEMORY = "memory_unavailable"
 
 
 def validate_login(data: bytes) -> bytes:
@@ -79,6 +95,10 @@ def encode_frame(value: object) -> bytes:
 
 def challenge(selector: str, request_id: str, components: tuple[str, ...]) -> dict:
     return {"selector": selector, "request_id": request_id, CHALLENGE_KEY: list(components)}
+
+
+def failure_frame(selector: str, request_id: str, failure: CredentialFailure) -> dict[str, str]:
+    return {"selector": selector, "request_id": request_id, "error": failure.value}
 
 
 def read_frame(fd: int, timeout: float | None = None) -> bytes | None:

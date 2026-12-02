@@ -15,7 +15,8 @@ from katchup.capture_fs import CaptureError
 from katchup.completion import Selector
 from katchup.config import ConfigError, load_config
 from katchup.credentials import (
-    REQUEST_ACTION, MemoryCredentialsUnavailable, challenge, encode_frame, read_logins,
+    REQUEST_ACTION, CredentialExchangeError, CredentialFailure, CredentialScopeMismatch,
+    MemoryCredentialsUnavailable, challenge, encode_frame, failure_frame, read_logins,
 )
 from katchup.rendering import OutputFormat
 from katchup.spool import RequestStatus, SourceSpool
@@ -113,10 +114,16 @@ def request_with_credentials(
     output: Output = OutputFormat.JSON, max_pending: PendingLimit = DEFAULT_MAX_PENDING,
 ) -> None:
     """Negotiate and receive a version 1 collector credential payload."""
-    def receive(components: tuple[str, ...]) -> dict[str, bytes]:
-        sys.stdout.buffer.write(encode_frame(challenge(selector, request_id, components)))
+    def send(frame: object) -> None:
+        sys.stdout.buffer.write(encode_frame(frame))
         sys.stdout.buffer.flush()
-        return read_logins(sys.stdin.fileno(), components)
+
+    def receive(components: tuple[str, ...]) -> dict[str, bytes]:
+        send(challenge(selector, request_id, components))
+        try:
+            return read_logins(sys.stdin.fileno(), components)
+        except (CaptureError, OSError):
+            raise CredentialExchangeError("collector credential exchange did not complete") from None
 
     with _capture_errors(ctx):
         try:
@@ -125,8 +132,13 @@ def request_with_credentials(
                 database_capture=capture_database, max_pending=max_pending,
                 load_credentials=receive,
             )
-        except MemoryCredentialsUnavailable:
-            print('{"error":"memory_unavailable"}', flush=True)
+        except (ConfigError, CaptureError, OSError) as error:
+            failure = {
+                CredentialScopeMismatch: CredentialFailure.SCOPE,
+                CredentialExchangeError: CredentialFailure.EXCHANGE,
+                MemoryCredentialsUnavailable: CredentialFailure.MEMORY,
+            }.get(type(error), CredentialFailure.CAPTURE)
+            send(failure_frame(selector, request_id, failure))
             raise
     _report_request(ctx, output, result)
 
